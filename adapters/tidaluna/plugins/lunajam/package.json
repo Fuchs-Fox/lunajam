@@ -1,0 +1,12 @@
+{
+  "name": "lunajam",
+  "version": "3.0.3",
+  "license": "GPL-3.0-or-later",
+  "description": "Listen together on TIDAL Desktop",
+  "author": {
+    "name": "Fuchs-Fox",
+    "url": "https://github.com/Fuchs-Fox"
+  },
+  "type": "module",
+  "main": "./src/index.ts"
+}

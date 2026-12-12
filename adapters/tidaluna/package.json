@@ -1,0 +1,30 @@
+{
+  "name": "lunajam",
+  "version": "3.0.3",
+  "private": true,
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "description": "Listen together on TIDAL Desktop",
+  "author": {
+    "name": "Fuchs-Fox",
+    "url": "https://github.com/Fuchs-Fox"
+  },
+  "plugins": [
+    "lunajam.mjs"
+  ],
+  "scripts": {
+    "build": "tsx ./build.ts",
+    "dev": "node ./devserve.mjs"
+  },
+  "dependencies": {
+    "@everything-jam/protocol": "*",
+    "@everything-jam/sync-engine": "*",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "tsx": "^4.23.12"
+  }
+}
