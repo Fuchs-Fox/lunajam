@@ -1,0 +1,16 @@
+{
+  "name": "@everything-jam/relay",
+  "version": "0.1.0",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "main": "./dist/server.mjs",
+  "dependencies": {
+    "@everything-jam/protocol": "*",
+    "@everything-jam/sync-engine": "*",
+    "ws": "^8.22.2"
+  },
+  "scripts": {
+    "build": "node ./build.mjs",
+    "start": "node ./dist/server.mjs"
+  }
+}

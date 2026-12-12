@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "jsx": "react-jsx",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "paths": {
+      "@everything-jam/protocol": ["../../packages/protocol/src/index.ts"],
+      "@everything-jam/sync-engine": ["../../packages/sync-engine/src/index.ts"]
+    }
+  },
+  "include": ["luna-env.d.ts", "plugins/**/*.ts", "plugins/**/*.tsx", "test/**/*.ts", "test/**/*.tsx"]
+}

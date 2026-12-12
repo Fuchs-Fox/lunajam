@@ -1,27 +1,25 @@
 services:
-  lunajam:
-    build:
-      context: ./server
-      dockerfile: Dockerfile
-    container_name: lunajam
-    ports:
-      - "127.0.0.1:${LUNAJAM_PORT:-8642}:${LUNAJAM_PORT:-8642}"
-    environment:
-      LUNAJAM_PORT: ${LUNAJAM_PORT:-8642}
-      LUNAJAM_HOST: ${LUNAJAM_HOST:-0.0.0.0}
-      LUNAJAM_PUBLIC_URL: ${LUNAJAM_PUBLIC_URL:-https://lunajam.sn0w13.de}
-      LUNAJAM_MAX_PARTICIPANTS: ${LUNAJAM_MAX_PARTICIPANTS:-32}
-      LUNAJAM_HOST_GRACE_MS: ${LUNAJAM_HOST_GRACE_MS:-20000}
-      LUNAJAM_ROOM_TTL_MS: ${LUNAJAM_ROOM_TTL_MS:-900000}
-      LUNAJAM_RATE_LIMIT: ${LUNAJAM_RATE_LIMIT:-60}
-      LUNAJAM_MAX_CONNECTIONS: ${LUNAJAM_MAX_CONNECTIONS:-512}
-      LUNAJAM_IDLE_MS: ${LUNAJAM_IDLE_MS:-90000}
-      LUNAJAM_MAX_ROOMS: ${LUNAJAM_MAX_ROOMS:-256}
-      LUNAJAM_ROOMS_PER_CONN: ${LUNAJAM_ROOMS_PER_CONN:-2}
-      LUNAJAM_TRUST_PROXY: ${LUNAJAM_TRUST_PROXY:-true}
-      LUNAJAM_TLS_CERT: ${LUNAJAM_TLS_CERT:-}
-      LUNAJAM_TLS_KEY: ${LUNAJAM_TLS_KEY:-}
+  everything-jam:
+    build: .
+    container_name: everything-jam
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:8788:8788"
+    environment:
+      PORT: "8788"
+      HOST: "0.0.0.0"
+      JAM_PUBLIC_URL: "https://jam.sn0w13.de"
+      JAM_DB_PATH: "/data/everything-jam.sqlite"
+      JAM_WEB_DIST: "/app/web-dist"
+      JAM_TRUST_PROXY: "true"
+      JAM_MAX_PARTICIPANTS: "64"
+      JAM_HOST_GRACE_MS: "90000"
+      JAM_ROOM_TTL_MS: "7200000"
+      ODESLI_API_KEY: "${ODESLI_API_KEY:-}"
+    volumes:
+      - jam_data:/data
+    tmpfs:
+      - /tmp
     mem_limit: 512m
     cpus: 2.0
     pids_limit: 128
@@ -30,3 +28,14 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8788/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  jam_data:
