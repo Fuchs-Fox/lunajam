@@ -12,6 +12,7 @@ import {
   TidalApi,
   getDispatched,
   resetLunaMock,
+  redux,
   setFakeMediaItems,
   setFakePlaybackContext,
   setFakeQueue,
@@ -56,22 +57,27 @@ function longQueue(length = 120) {
   return Array.from({ length }, (_, i) => ({ uid: `n${i}`, mediaItemId: String(1000 + i) }))
 }
 
-function makeSync(getRoom: () => RoomState | null, getRole: () => 'host' | 'guest' | null) {
+function makeSync(getRoom: () => RoomState | null, getRole: () => 'host' | 'guest' | null, canGuestEdit = false) {
   const unloads = new Set<() => void>()
   const replaced: Array<[CanonicalTrackInput[], number]> = []
+  const moved: Array<[number, number]> = []
   const unresolvable: CanonicalTrack[] = []
+  const send = { ok: true }
   const sync = new TidalQueueSync(unloads, {
     isActive: () => Boolean(getRoom()),
     getRole,
-    canGuestEdit: () => false,
-    canGuestAdd: () => false,
+    canGuestEdit: () => canGuestEdit,
+    canGuestAdd: () => canGuestEdit,
     getLocalProfile: () => host,
     getRoom,
     onGuestAdd: () => {},
-    onGuestMove: () => {},
+    onGuestMove: (from, to) => moved.push([from, to]),
     onGuestRemove: () => {},
     onGuestSelectIndex: () => {},
-    onHostReplaceQueue: (queue, currentIndex) => replaced.push([queue, currentIndex]),
+    onHostReplaceQueue: (queue, currentIndex) => {
+      replaced.push([queue, currentIndex])
+      return send.ok
+    },
     onEnrichTrack: () => {},
     onUnresolvableTrack: (t) => unresolvable.push(t),
     onStartJamWithTracks: () => {},
@@ -81,7 +87,9 @@ function makeSync(getRoom: () => RoomState | null, getRole: () => 'host' | 'gues
   return {
     sync,
     replaced,
+    moved,
     unresolvable,
+    send,
     actionsSince(mark: number) {
       return getDispatched().slice(mark).map((d) => d.type)
     },
@@ -322,6 +330,143 @@ describe('TidalQueueSync host queue and seeding', () => {
 
     expect(h.unresolvable).toHaveLength(9)
     expect(new Set(h.unresolvable.map((t) => t.uid)).size).toBe(9)
+    h.dispose()
+  })
+
+  const settleReconcile = () => new Promise((r) => setTimeout(r, 25))
+  const four = [
+    { uid: 'n0', mediaItemId: 'a' },
+    { uid: 'n1', mediaItemId: 'b' },
+    { uid: 'n2', mediaItemId: 'c' },
+    { uid: 'n3', mediaItemId: 'd' },
+  ]
+  const fourRoom = [track('r-a', 'a'), track('r-b', 'b'), track('r-c', 'c'), track('r-d', 'd')]
+  const nativeOrder = () => PlayState.playQueue.elements.map((el) => el.mediaItemId)
+
+  it('sends the room window only when it changed, although the store hands out a new array on every action', async () => {
+    setFakeQueue(four.slice(0, 2), 0)
+    setFakePlaybackContext('a')
+    const base = fourRoom.slice(0, 2)
+    const room = roomOf(base, 0)
+    const h = makeSync(() => room, () => 'host')
+    h.sync.applyRoomToNative(room)
+
+    const before = PlayState.playQueue.elements
+    for (let i = 0; i < 20; i++) redux.actions['playbackControls/SEEK']?.(1)
+    await settleReconcile()
+    expect(PlayState.playQueue.elements).not.toBe(before)
+    expect(h.replaced).toHaveLength(1)
+
+    redux.actions['playQueue/ADD_LAST']?.({ context: { type: 'UNKNOWN' }, mediaItemIds: ['c'] })
+    await settleReconcile()
+    expect(h.replaced).toHaveLength(2)
+    expect(h.replaced[1]![0].map((t) => t.ids.tidal)).toEqual(nativeOrder())
+
+    for (let i = 0; i < 20; i++) redux.actions['playbackControls/SEEK']?.(2)
+    await settleReconcile()
+    expect(h.replaced).toHaveLength(2)
+    h.dispose()
+  })
+
+  it('tries the room window again while the relay cannot take it', async () => {
+    setFakeQueue(four.slice(0, 2), 0)
+    setFakePlaybackContext('a')
+    const room = roomOf(fourRoom.slice(0, 2), 0)
+    const h = makeSync(() => room, () => 'host')
+    h.sync.applyRoomToNative(room)
+
+    h.send.ok = false
+    for (let i = 0; i < 3; i++) {
+      h.sync.scheduleHostReconcile()
+      await settleReconcile()
+    }
+    expect(h.replaced).toHaveLength(3)
+
+    h.send.ok = true
+    for (let i = 0; i < 3; i++) {
+      h.sync.scheduleHostReconcile()
+      await settleReconcile()
+    }
+    expect(h.replaced).toHaveLength(4)
+    h.dispose()
+  })
+
+  it('keeps a guest on the track TIDAL already moved to while the room index is still behind', () => {
+    setFakeQueue(four.slice(0, 2), 1)
+    const room = roomOf(fourRoom.slice(0, 2), 0)
+    const h = makeSync(() => room, () => 'guest')
+    const mark = getDispatched().length
+
+    h.sync.applyRoomToNative(room)
+
+    expect(h.actionsSince(mark)).not.toContain('playQueue/RESET')
+    expect(PlayState.playQueue.currentIndex).toBe(1)
+
+    h.sync.applyRoomToNative(roomOf([fourRoom[0]!, fourRoom[2]!], 0))
+    expect(h.actionsSince(mark)).toContain('playQueue/RESET')
+    expect(nativeOrder()).toEqual(['a', 'c'])
+    h.dispose()
+  })
+
+  it('lands a reordered track on the same slot in the room and in TIDAL', () => {
+    setFakeQueue(four, 0)
+    setFakePlaybackContext('a')
+    let room = roomOf(fourRoom, 0)
+    const h = makeSync(() => room, () => 'host')
+    h.sync.applyRoomToNative(room)
+
+    const moved = (fromIndex: number, toIndex: number, order: string[]) => {
+      h.sync.applyQueueOp({ kind: 'move', fromIndex, toIndex, currentIndex: 0 })
+      expect(nativeOrder()).toEqual(order)
+      room = roomOf(order.map((id) => fourRoom.find((t) => t.ids.tidal === id)!), 0)
+      h.sync.applyRoomToNative(room)
+    }
+
+    moved(0, 2, ['b', 'c', 'a', 'd'])
+    moved(3, 1, ['b', 'd', 'c', 'a'])
+    moved(1, 3, ['b', 'c', 'a', 'd'])
+    h.dispose()
+  })
+
+  it('turns a drag by a guest into the slot TIDAL itself would have used', () => {
+    setFakeQueue(four, 0)
+    const room = roomOf(fourRoom, 0)
+    const h = makeSync(() => room, () => 'guest', true)
+    h.sync.applyRoomToNative(room)
+    const mark = getDispatched().length
+
+    redux.actions['playQueue/MOVE_TRACK']?.({ fromIndex: 0, toIndex: 2 })
+    redux.actions['playQueue/MOVE_TRACK']?.({ fromIndex: 3, toIndex: 1 })
+    redux.actions['playQueue/MOVE_TRACK']?.({ fromIndex: 0, toIndex: 4 })
+
+    expect(h.moved).toEqual([
+      [0, 1],
+      [3, 1],
+      [0, 3],
+    ])
+    expect(getDispatched().slice(mark)).toHaveLength(0)
+    h.dispose()
+  })
+
+  it('does not drag the host back when the echo of its own queue arrives after it skipped on', () => {
+    setFakeQueue(four, 0)
+    setFakePlaybackContext('a')
+    let room = roomOf(fourRoom, 0)
+    const h = makeSync(() => room, () => 'host')
+    h.sync.applyRoomToNative(room)
+    PlayState.playQueue.currentIndex = 2
+    setFakePlaybackContext('c')
+
+    room = roomOf(fourRoom, 1)
+    h.sync.applyQueueOp({ kind: 'replace', queue: [], currentIndex: 1 })
+    const mark = getDispatched().length
+    h.sync.applyRoomToNative(room)
+    expect(h.actionsSince(mark)).not.toContain('playQueue/MOVE_TO')
+
+    room = roomOf(fourRoom, 0)
+    h.sync.applyRoomToNative(room)
+    expect(h.actionsSince(mark)).toContain('playQueue/MOVE_TO')
+    expect(PlayState.playQueue.currentIndex).toBe(0)
     h.dispose()
   })
 })

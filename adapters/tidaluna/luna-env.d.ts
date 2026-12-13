@@ -49,7 +49,7 @@ declare module '@luna/lib' {
       duration?: number
       isrc?: string | null
       artists?: Array<{ id?: ItemId; name?: string }>
-      album?: { title?: string; cover?: string }
+      album?: { id?: ItemId; title?: string; cover?: string }
     }
     export interface StoredMediaItem {
       type: string
@@ -116,7 +116,7 @@ declare module '@luna/lib' {
   }
 
   export const MediaItem: {
-    fromId(itemId?: redux.ItemId): Promise<MediaItemInstance | undefined>
+    fromId(itemId?: redux.ItemId, contentType?: 'track' | 'video'): Promise<MediaItemInstance | undefined>
     fromIsrc?(isrc: string): Promise<MediaItemInstance | undefined>
     fromPlaybackContext(): Promise<MediaItemInstance | undefined>
     onMediaTransition(unloads: Set<LunaUnload>, cb: (item: unknown) => void): () => void

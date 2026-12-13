@@ -32,6 +32,9 @@ const HOST_PLAYBACK_ACTIONS: redux.ActionType[] = [
   'playbackControls/TOGGLE_PLAYBACK',
 ]
 
+const AHEAD_GRACE_MS = 1500
+const TRACK_END_WINDOW_MS = 3000
+
 export function detectTidalEngine(): DetectedTidalEngine {
   const storeState = redux.store.getState() as {
     player?: { activeDeviceMode?: string; activeDeviceId?: string }
@@ -93,6 +96,7 @@ export class TidalPlaybackBridge {
   private pendingLoadAt = 0
   private lastTelemetryAt = 0
   private preResolvedForIndex = -1
+  private aheadSince: number | null = null
   private disposed = false
 
   constructor(
@@ -107,9 +111,7 @@ export class TidalPlaybackBridge {
       getCurrentQueue: () => CanonicalTrack[]
       getCurrentIndex: () => number
       getTidalIdForTrack: (track: CanonicalTrack | undefined) => string | null
-      getQueueIndexByUid: (uid: string) => number
       onHostBroadcastAnchor: (anchor: PlaybackAnchor) => void
-      onHostSelectIndex: (index: number) => void
       onGuestControl: (action: ControlAction, posMs?: number) => void
       onPreResolveNext?: (nextIndex: number) => void
       onTelemetry: (telemetry: PeerTelemetry, localDriftMs: number | null) => void
@@ -209,8 +211,8 @@ export class TidalPlaybackBridge {
         const pid = p?.mediaProduct?.productId ?? p?.productId
         const queue = this.hooks.getCurrentQueue()
         const curIdx = this.hooks.getCurrentIndex()
-        const expectedTidalId = this.hooks.getTidalIdForTrack(queue[curIdx])
-        if (expectedTidalId && pid !== undefined && String(pid) !== expectedTidalId) {
+        const allowedIds = [queue[curIdx], queue[curIdx + 1]].map((t) => this.hooks.getTidalIdForTrack(t))
+        if (pid !== undefined && !allowedIds.includes(String(pid))) {
           return true
         }
       },
@@ -380,18 +382,22 @@ export class TidalPlaybackBridge {
       if (PlayState.playing) this.ownOp(() => PlayState.pause())
       this.drift.resetState()
       this.lastTrackUid = activeTrack.uid
-      this.hooks.onTelemetry(
-        {
-          driftMs: 0,
-          rttMs: Math.round(this.hooks.getClock().rttMs()),
-          skewPpm: Math.round(this.hooks.getClock().skewPpm() * 10) / 10,
-          outputLatencyMs: this.effectiveOutputLatencyMs(engine),
-          buffering: false,
-          adIsolated: false,
-          updatedAtMs: Date.now(),
-        },
-        null,
-      )
+      const nowWall = Date.now()
+      if (nowWall - this.lastTelemetryAt >= 1000) {
+        this.lastTelemetryAt = nowWall
+        this.hooks.onTelemetry(
+          {
+            driftMs: 0,
+            rttMs: Math.round(this.hooks.getClock().rttMs()),
+            skewPpm: Math.round(this.hooks.getClock().skewPpm() * 10) / 10,
+            outputLatencyMs: this.effectiveOutputLatencyMs(engine),
+            buffering: false,
+            adIsolated: false,
+            updatedAtMs: nowWall,
+          },
+          null,
+        )
+      }
       return
     }
 
@@ -421,6 +427,14 @@ export class TidalPlaybackBridge {
     const targetNativeIdx = pq.elements.findIndex(
       (el: redux.PlayQueueElement) => String(el.mediaItemId) === targetTidalId,
     )
+
+    if (this.nativeTrackJustEnded(pq, queue, curIdx, targetNativeIdx, anchor)) {
+      this.aheadSince ??= performance.now()
+      if (performance.now() - this.aheadSince < AHEAD_GRACE_MS) return
+    } else {
+      this.aheadSince = null
+    }
+
     const trackSwitched =
       this.lastTrackUid !== activeTrack.uid || this.lastTidalId !== targetTidalId
     if (trackSwitched) {
@@ -432,7 +446,7 @@ export class TidalPlaybackBridge {
     const actualMismatch = actualTidalId !== null && actualTidalId !== targetTidalId
     const mustTriggerLoad =
       targetNativeIdx >= 0
-        ? pq.currentIndex !== targetNativeIdx || actualMismatch || trackSwitched
+        ? pq.currentIndex !== targetNativeIdx || actualMismatch || (trackSwitched && actualTidalId === null)
         : actualMismatch || trackSwitched
 
     if (mustTriggerLoad) {
@@ -530,6 +544,29 @@ export class TidalPlaybackBridge {
     }
   }
 
+  private nativeTrackJustEnded(
+    pq: { elements: ReadonlyArray<{ mediaItemId: unknown }>; currentIndex: number },
+    queue: CanonicalTrack[],
+    roomIdx: number,
+    targetNativeIdx: number,
+    anchor: PlaybackAnchor,
+  ): boolean {
+    const nativeEl = pq.elements[pq.currentIndex]
+    const current = queue[roomIdx]
+    const next = queue[roomIdx + 1]
+    if (!nativeEl || !current || !next || targetNativeIdx < 0 || pq.currentIndex !== targetNativeIdx + 1) return false
+    if (this.hooks.getTidalIdForTrack(next) !== String(nativeEl.mediaItemId)) return false
+    if (current.durationMs <= 0 || !anchor.playing || anchor.hostAdPaused) return false
+    const posMs = computeExpectedEnginePosMs({
+      anchor,
+      guestServerNowMs: this.hooks.getClock().serverNow(),
+      guestOutputLatencyMs: this.effectiveOutputLatencyMs(detectTidalEngine()),
+      mediaOffsetMs: current.mediaOffsetMs ?? 0,
+      trackDurationMs: current.durationMs,
+    })
+    return posMs >= current.durationMs - TRACK_END_WINDOW_MS
+  }
+
   resetSync(): void {
     this.drift.resetState()
     this.lastTrackUid = null
@@ -537,6 +574,7 @@ export class TidalPlaybackBridge {
     this.pendingLoadTrackId = null
     this.unavailableTidalId = null
     this.preResolvedForIndex = -1
+    this.aheadSince = null
     const engine = detectTidalEngine()
     this.writeMediaRate(engine.mediaEl, 1)
   }

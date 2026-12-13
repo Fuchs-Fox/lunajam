@@ -210,15 +210,23 @@ function pushPage(pathname: string, search = ''): boolean {
   }
 }
 
-export function openTidalArtist(artistId?: redux.ItemId): boolean {
-  const id = Number(artistId)
-  if (artistId === undefined || !Number.isInteger(id) || id <= 0) return false
+function openContentPage(action: string, kind: 'artist' | 'album', rawId?: redux.ItemId): boolean {
+  const id = Number(rawId)
+  if (rawId === undefined || !Number.isInteger(id) || id <= 0) return false
   try {
-    redux.actions['content/LOAD_ARTIST']?.({ artistId: id })
+    redux.actions[action]?.({ [`${kind}Id`]: id })
   } catch {
     void 0
   }
-  return pushPage(`/artist/${id}`)
+  return pushPage(`/${kind}/${id}`)
+}
+
+export function openTidalArtist(artistId?: redux.ItemId): boolean {
+  return openContentPage('content/LOAD_ARTIST', 'artist', artistId)
+}
+
+export function openTidalAlbum(albumId?: redux.ItemId): boolean {
+  return openContentPage('content/LOAD_ALBUM', 'album', albumId)
 }
 
 export function openTidalSearch(query: string): boolean {

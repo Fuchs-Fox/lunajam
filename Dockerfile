@@ -1,13 +1,13 @@
 FROM node:22-alpine AS builder
 WORKDIR /src
 
-COPY package.json tsconfig.base.json ./
+COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages/protocol/package.json packages/protocol/
 COPY packages/sync-engine/package.json packages/sync-engine/
 COPY apps/relay/package.json apps/relay/
 COPY apps/web/package.json apps/web/
 
-RUN node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));p.workspaces=['packages/*','apps/*'];p.scripts.build=p.scripts.build.replace(' && npm run build -w lunajam','');delete p.devDependencies.luna;fs.writeFileSync('package.json',JSON.stringify(p,null,2));" && npm install
+RUN node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));p.workspaces=['packages/*','apps/*'];p.scripts.build=p.scripts.build.replace(' && npm run build -w lunajam','');delete p.devDependencies.luna;fs.writeFileSync('package.json',JSON.stringify(p,null,2));" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund && npm ci --ignore-scripts --no-audit --no-fund
 
 COPY packages packages
 COPY apps apps

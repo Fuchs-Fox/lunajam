@@ -133,6 +133,7 @@ async function joinJam(input: string, audioMode: AudioMode, serverUrl?: string):
     profile: localProfile(session.snapshot().cid ?? ''),
     syncProfile,
     audioMode,
+    peerId: cfg.peerId,
   })
   if (!ok) {
     const err = session.snapshot().error
@@ -192,9 +193,7 @@ const playback = new TidalPlaybackBridge(unloads, {
   getCurrentQueue: () => session.snapshot().room?.queue ?? [],
   getCurrentIndex: () => session.snapshot().room?.currentIndex ?? -1,
   getTidalIdForTrack: (track) => queueSync.getTidalIdForTrack(track),
-  getQueueIndexByUid: (uid) => session.snapshot().room?.queue.findIndex((t) => t.uid === uid) ?? -1,
   onHostBroadcastAnchor: (anchor) => session.sendAnchor(anchor),
-  onHostSelectIndex: (index) => session.selectQueueIndex(index),
   onGuestControl: (action, posMs) => session.sendControl(action, posMs),
   onPreResolveNext: (nextIndex) => {
     const next = session.snapshot().room?.queue[nextIndex]

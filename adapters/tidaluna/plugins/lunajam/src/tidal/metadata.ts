@@ -5,7 +5,7 @@ import {
   type CanonicalTrackInput,
   type TrackEnrichPatch,
 } from '@everything-jam/protocol'
-import { openTidalArtist, openTidalSearch } from './identity'
+import { openTidalAlbum, openTidalArtist, openTidalSearch } from './identity'
 
 export interface TrackMeta {
   tidalId: string
@@ -24,6 +24,7 @@ export interface ResolvedTidalMatch {
 
 export type TrackArtist = { id?: redux.ItemId; name?: string }
 export type TrackArtistLink = { id?: redux.ItemId; name: string }
+export type TrackAlbumLink = { id?: redux.ItemId; title: string }
 
 const NO_ARTISTS: TrackArtist[] = []
 const PLACEHOLDER_ARTISTS = new Set(['TIDAL', 'Unknown Artist'])
@@ -69,7 +70,10 @@ export function ensureTrackInStore(trackId: string): Promise<boolean> {
   if (existing) return existing
   const work = (async () => {
     try {
-      const item = await MediaItem.fromId(toNativeItemId(trackId))
+      const id = toNativeItemId(trackId)
+      const item =
+        (await MediaItem.fromId(id).catch(() => undefined)) ??
+        (await MediaItem.fromId(id, 'video').catch(() => undefined))
       if (item && !metaCache.has(trackId)) {
         resolveTrackMeta(trackId).catch(() => {})
       }
@@ -102,10 +106,6 @@ export async function ensureQueueInStore(trackIds: string[], priorityTrackId?: s
   return fetchedAny
 }
 
-export function getCachedMeta(trackId: string): TrackMeta | undefined {
-  return metaCache.get(trackId)
-}
-
 function formatTrackTitle(title: string, version?: string | null): string {
   if (!version || title.toLowerCase().includes(version.toLowerCase())) return title
   return `${title} (${version})`
@@ -136,13 +136,21 @@ export function readStoredTrackMeta(trackId: string): TrackMeta | null {
   }
 }
 
-export function trackArtists(trackId?: string): TrackArtist[] {
-  if (!trackId) return NO_ARTISTS
+function storedTrack(trackId?: string): redux.Track | undefined {
+  if (!trackId) return undefined
   const state = redux.store.getState() as {
     content?: { mediaItems?: Record<string, redux.StoredMediaItem> }
   }
   const entry = state.content?.mediaItems?.[trackId]
-  return entry?.type === 'track' && entry.item?.artists ? entry.item.artists : NO_ARTISTS
+  return entry?.type === 'track' ? entry.item : undefined
+}
+
+export function trackArtists(trackId?: string): TrackArtist[] {
+  return storedTrack(trackId)?.artists ?? NO_ARTISTS
+}
+
+export function trackAlbum(trackId?: string): redux.Track['album'] | null {
+  return storedTrack(trackId)?.album ?? null
 }
 
 export const subscribeTrackStore = (onChange: () => void): (() => void) => redux.store.subscribe(onChange)
@@ -172,6 +180,20 @@ export async function openTrackArtist(track: CanonicalTrack, name: string): Prom
   if (openTidalArtist(findId())) return true
   if (tidalId && (await ensureTrackInStore(tidalId)) && openTidalArtist(findId())) return true
   return openTidalSearch(name)
+}
+
+export function trackAlbumLink(track: CanonicalTrack, album = trackAlbum(track.ids?.tidal)): TrackAlbumLink | null {
+  const title = album?.title?.trim() || track.album?.trim()
+  if (!title) return null
+  return album?.id === undefined ? { title } : { id: album.id, title }
+}
+
+export async function openTrackAlbum(track: CanonicalTrack): Promise<boolean> {
+  const tidalId = track.ids?.tidal
+  if (openTidalAlbum(trackAlbum(tidalId)?.id)) return true
+  if (tidalId && (await ensureTrackInStore(tidalId)) && openTidalAlbum(trackAlbum(tidalId)?.id)) return true
+  const link = trackAlbumLink(track)
+  return link ? openTidalSearch(link.title) : false
 }
 
 export function trackMetaFor(trackId: string): TrackMeta | null {
@@ -278,6 +300,7 @@ export async function resolveCanonicalToTidalId(
   if (inflight) return inflight
 
   const work = (async (): Promise<ResolvedTidalMatch | null> => {
+    let answered = false
     try {
       const normalizedIsrc = normalizeIsrc(track.isrc)
       if (normalizedIsrc && typeof MediaItem.fromIsrc === 'function') {
@@ -297,6 +320,7 @@ export async function resolveCanonicalToTidalId(
         }>(
           `https://desktop.tidal.com/v1/search/tracks?query=${encodeURIComponent(query)}&limit=5&${TidalApi.queryArgs()}`,
         ).catch(() => undefined)
+        answered = searchResp !== undefined
 
         const candidates = searchResp?.items ?? searchResp?.tracks?.items ?? []
         const targetDur = track.durationMs
@@ -321,7 +345,7 @@ export async function resolveCanonicalToTidalId(
         }
       }
 
-      setLru(foreignResolutionCache, key, null)
+      if (answered) setLru(foreignResolutionCache, key, null)
       return null
     } finally {
       foreignResolutionInFlight.delete(key)

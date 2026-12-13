@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
+  applyQueuePatch,
   decodeClientMsg,
   decodeServerMsg,
   encodeMsg,
   formatCode,
+  generatePeerId,
   isRoomCode,
   normalizeIsrc,
   parseJoinTarget,
@@ -11,6 +13,8 @@ import {
   type ClientMsg,
   type ParticipantProfile,
   type PlaybackAnchor,
+  type QueuePatchOp,
+  type RoomState,
   type ServerMsg,
 } from '../src/index.js'
 
@@ -132,7 +136,7 @@ describe('@everything-jam/protocol v3', () => {
           {
             uid: 'u1',
             title: 'He\u202Ello\u2069',
-            artist: 'Art\u0007ist',
+            artist: 'Art\u0007ist\u200B\u200D\u061C',
             durationMs: 180_000,
             isrc: 'gb-arl-93-00135',
             ids: { spotify: '4cOdK2wGLETKBW3PvgPWqT' },
@@ -186,5 +190,108 @@ describe('@everything-jam/protocol v3', () => {
       token: 'K7M4P9Q2',
       serverUrl: 'https://jam.sn0w13.de',
     })
+  })
+
+  it('applies every queue patch to a room the same way for all clients', () => {
+    const track = (n: number): CanonicalTrack => ({ ...sampleTrack, uid: `t_${n}` })
+    const room: RoomState = {
+      code: 'K7M4P9Q2',
+      hostCid: 'c_host',
+      allowGuestControl: true,
+      allowGuestAdd: true,
+      participants: [],
+      queue: [track(1), track(2), track(3)],
+      queueRev: 1,
+      currentIndex: 1,
+      anchor: sampleAnchor,
+    }
+    const applied = (rev: number, op: QueuePatchOp) => {
+      const next = applyQueuePatch(room, rev, op)
+      return { rev: next.queueRev, index: next.currentIndex, queue: next.queue.map((t) => t.uid) }
+    }
+
+    expect(applied(2, { kind: 'add', insert: 'next', tracks: [track(4)], currentIndex: 1 })).toEqual({
+      rev: 2,
+      index: 1,
+      queue: ['t_1', 't_2', 't_4', 't_3'],
+    })
+    expect(applied(3, { kind: 'add', insert: 'last', tracks: [track(4)], currentIndex: 1 })).toEqual({
+      rev: 3,
+      index: 1,
+      queue: ['t_1', 't_2', 't_3', 't_4'],
+    })
+    expect(applied(4, { kind: 'remove', uid: 't_1', currentIndex: 0 })).toEqual({
+      rev: 4,
+      index: 0,
+      queue: ['t_2', 't_3'],
+    })
+    expect(applied(5, { kind: 'move', fromIndex: 2, toIndex: 0, currentIndex: 2 })).toEqual({
+      rev: 5,
+      index: 2,
+      queue: ['t_3', 't_1', 't_2'],
+    })
+    expect(applied(6, { kind: 'move', fromIndex: 9, toIndex: 0, currentIndex: 1 })).toEqual({
+      rev: 6,
+      index: 1,
+      queue: ['t_1', 't_2', 't_3'],
+    })
+    expect(applied(7, { kind: 'clear', currentIndex: 1 })).toEqual({ rev: 7, index: -1, queue: [] })
+    expect(applied(8, { kind: 'select', currentIndex: 2 })).toEqual({ rev: 8, index: 2, queue: ['t_1', 't_2', 't_3'] })
+    expect(applied(9, { kind: 'replace', queue: [track(7)], currentIndex: 0 })).toEqual({
+      rev: 9,
+      index: 0,
+      queue: ['t_7'],
+    })
+    expect(room.queue).toHaveLength(3)
+  })
+
+  it('decodes a room state that holds a full queue of 500 hydrated tracks', () => {
+    const long = 'x'.repeat(180)
+    const queue: CanonicalTrack[] = Array.from({ length: 500 }, (_, i) => ({
+      ...sampleTrack,
+      uid: `t_${i}`,
+      title: `Track ${i} of a long queue`,
+      artist: long,
+      album: long,
+    }))
+    const state: RoomState = {
+      code: 'K7M4P9Q2',
+      hostCid: 'c_host',
+      allowGuestControl: true,
+      allowGuestAdd: true,
+      participants: [],
+      queue,
+      queueRev: 1,
+      currentIndex: 0,
+      anchor: sampleAnchor,
+    }
+
+    const raw = encodeMsg({ v: 3, t: 'room.state', state })
+    expect(raw.length).toBeGreaterThan(262_144)
+    expect(decodeServerMsg(raw)).toEqual({ v: 3, t: 'room.state', state })
+  })
+
+  it('keeps a well-formed device id on a join and drops anything else', () => {
+    const join = (peerId: unknown) =>
+      decodeClientMsg(
+        JSON.stringify({
+          v: 3,
+          t: 'room.join',
+          code: 'abcd-efgh',
+          profile: hostProfile,
+          syncProfile: 'passive',
+          audioMode: 'speaker',
+          peerId,
+        }),
+      )
+
+    expect(join('peer_abcDEF-09_1234')).toMatchObject({ t: 'room.join', peerId: 'peer_abcDEF-09_1234' })
+    for (const bad of ['short id!', 'x'.repeat(65), 42, undefined]) {
+      expect(join(bad)).not.toHaveProperty('peerId')
+    }
+
+    const ids = new Set(Array.from({ length: 50 }, generatePeerId))
+    expect(ids.size).toBe(50)
+    for (const id of ids) expect(id).toMatch(/^[A-Za-z0-9_-]{32}$/)
   })
 })

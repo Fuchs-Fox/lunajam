@@ -1,6 +1,7 @@
 import {
   DEFAULT_HUB_URL,
   LEGACY_LUNAJAM_URL,
+  applyQueuePatch,
   decodeServerMsg,
   encodeMsg,
   isRoomCode,
@@ -79,6 +80,7 @@ type PendingIntent =
       profile: ParticipantProfile
       syncProfile: SyncProfile
       audioMode: AudioMode
+      peerId?: string
     }
   | {
       kind: 'standby'
@@ -90,6 +92,7 @@ type PendingIntent =
 const WS_OPEN = 1
 const PONG_TIMEOUT_MS = 10_000
 const FETCH_TIMEOUT_MS = 8000
+const ERROR_SHOWN_MS = 8000
 const TERMINAL_ROOM_ERRORS = new Set([
   'room_not_found',
   'room_banned',
@@ -101,54 +104,13 @@ const TERMINAL_ROOM_ERRORS = new Set([
   'host_replaced',
 ])
 
-function applyQueuePatch(room: RoomState, rev: number, op: QueuePatchOp): RoomState {
-  const queue = [...room.queue]
-  let currentIndex = op.currentIndex
-  switch (op.kind) {
-    case 'add': {
-      if (op.insert === 'next' && room.currentIndex >= 0 && room.currentIndex < queue.length) {
-        queue.splice(room.currentIndex + 1, 0, ...op.tracks)
-      } else {
-        queue.push(...op.tracks)
-      }
-      break
-    }
-    case 'remove': {
-      const idx = queue.findIndex((t) => t.uid === op.uid)
-      if (idx >= 0) queue.splice(idx, 1)
-      break
-    }
-    case 'move': {
-      if (
-        op.fromIndex >= 0 &&
-        op.fromIndex < queue.length &&
-        op.toIndex >= 0 &&
-        op.toIndex < queue.length
-      ) {
-        const [item] = queue.splice(op.fromIndex, 1)
-        if (item) queue.splice(op.toIndex, 0, item)
-      }
-      break
-    }
-    case 'clear': {
-      queue.length = 0
-      currentIndex = -1
-      break
-    }
-    case 'select':
-      break
-    case 'replace':
-      return { ...room, queue: op.queue, queueRev: rev, currentIndex }
-  }
-  return { ...room, queue, queueRev: rev, currentIndex }
-}
-
 export class SessionClient {
   readonly clock = new ClockSync()
   private ws: WsLike | null = null
   private wsUrl = ''
   private pingTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private errorTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectAttempt = 0
   private unansweredPingAt: number | null = null
   private hostToken: string | null = null
@@ -331,11 +293,16 @@ export class SessionClient {
     profile: ParticipantProfile
     syncProfile: SyncProfile
     audioMode: AudioMode
+    peerId?: string
   }): Promise<boolean> {
     if (this.disposed) return false
     const parsed = parseJoinTarget(opts.input)
     if (!parsed) {
       this.updateState({ error: 'Invalid Jam code or invite link' })
+      return false
+    }
+    if (this.state.room && (isStandbyToken(parsed.token) || this.state.room.code !== normalizeCode(parsed.token))) {
+      this.updateState({ error: 'Leave the current Jam first' })
       return false
     }
 
@@ -392,6 +359,7 @@ export class SessionClient {
       profile: opts.profile,
       syncProfile: opts.syncProfile,
       audioMode: opts.audioMode,
+      ...(opts.peerId ? { peerId: opts.peerId } : {}),
     }
     this.updateState({
       status: 'connecting',
@@ -526,12 +494,14 @@ export class SessionClient {
     this.send({ v: 3, t: 'queue.select', index })
   }
 
-  replaceQueue(queue: CanonicalTrackInput[], currentIndex: number): void {
-    if (this.intent?.kind === 'create') {
-      this.intent.queue = queue
-      this.intent.currentIndex = currentIndex
+  replaceQueue(queue: CanonicalTrackInput[], currentIndex: number): boolean {
+    const pending = this.intent
+    const queued = pending?.kind === 'create'
+    if (queued) {
+      pending.queue = queue
+      pending.currentIndex = currentIndex
     }
-    this.send({ v: 3, t: 'queue.replace', queue, currentIndex })
+    return queued || this.send({ v: 3, t: 'queue.replace', queue, currentIndex })
   }
 
   enrichTrack(patch: TrackEnrichPatch): void {
@@ -557,6 +527,7 @@ export class SessionClient {
     this.disposed = true
     this.joinSeq += 1
     this.clearReconnect()
+    if (this.errorTimer !== null) clearTimeout(this.errorTimer)
     this.intent = null
     this.disconnectSocket()
     this.stateListeners.clear()
@@ -658,6 +629,7 @@ export class SessionClient {
           profile: intent.profile,
           syncProfile: intent.syncProfile,
           audioMode: intent.audioMode,
+          ...(intent.peerId ? { peerId: intent.peerId } : {}),
         })
         return
     }
@@ -794,6 +766,11 @@ export class SessionClient {
           this.state.status !== 'connected'
         if (!terminal) {
           this.updateState({ error: msg.message })
+          if (this.errorTimer !== null) clearTimeout(this.errorTimer)
+          this.errorTimer = setTimeout(() => {
+            this.errorTimer = null
+            if (!this.disposed && this.state.error === msg.message) this.updateState({ error: null })
+          }, ERROR_SHOWN_MS)
           return
         }
         this.clearReconnect()
@@ -804,6 +781,8 @@ export class SessionClient {
           status: 'idle',
           role: null,
           room: null,
+          standbyId: null,
+          standbyCode: null,
           error: msg.message,
           endReason: msg.code === 'room_banned' ? 'banned' : null,
           localDriftMs: null,

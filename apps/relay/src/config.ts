@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { MAX_PARTICIPANTS } from '@everything-jam/protocol'
 
 export interface RelayConfig {
   port: number
@@ -51,9 +52,15 @@ function detectWebDistDir(): string | undefined {
   return undefined
 }
 
+function withScheme(raw: string): string {
+  if (!raw || raw === '*') return raw
+  return /^https?:\/\//i.test(raw) ? raw : `https://${raw}`
+}
+
 export function loadConfig(): RelayConfig {
-  const publicRaw = (process.env.JAM_PUBLIC_URL ?? 'https://jam.sn0w13.de').trim()
-  const publicUrl = publicRaw.replace(/\/+$/, '') || 'https://jam.sn0w13.de'
+  const publicUrl =
+    withScheme((process.env.JAM_PUBLIC_URL ?? 'https://jam.sn0w13.de').trim()).replace(/\/+$/, '') ||
+    'https://jam.sn0w13.de'
   const webDistDir = detectWebDistDir()
   const odesliApiKey = process.env.ODESLI_API_KEY?.trim()
 
@@ -64,7 +71,7 @@ export function loadConfig(): RelayConfig {
     dbPath: process.env.JAM_DB_PATH?.trim() || './data/everything-jam.sqlite',
     ...(webDistDir ? { webDistDir } : {}),
     trustProxy: boolEnv('JAM_TRUST_PROXY', true),
-    maxParticipants: intEnv('JAM_MAX_PARTICIPANTS', 64, 2),
+    maxParticipants: Math.min(intEnv('JAM_MAX_PARTICIPANTS', MAX_PARTICIPANTS, 2), MAX_PARTICIPANTS),
     hostGraceMs: intEnv('JAM_HOST_GRACE_MS', 90_000, 50),
     roomTtlMs: intEnv('JAM_ROOM_TTL_MS', 7_200_000, 1_000),
     rateLimitPerSec: intEnv('JAM_RATE_LIMIT_PER_SEC', 120, 10),
@@ -75,7 +82,7 @@ export function loadConfig(): RelayConfig {
     allowedOrigins: new Set(
       (process.env.JAM_ALLOWED_ORIGINS ?? '')
         .split(',')
-        .map((item) => item.trim().toLowerCase().replace(/\/+$/, ''))
+        .map((item) => withScheme(item.trim().toLowerCase().replace(/\/+$/, '')))
         .filter(Boolean),
     ),
     ...(odesliApiKey ? { odesliApiKey } : {}),

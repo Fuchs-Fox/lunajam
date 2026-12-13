@@ -9,8 +9,10 @@ import { SessionClient } from '../plugins/lunajam/src/session/client'
 import { storage } from '../plugins/lunajam/src/tidal/storage'
 import { FooterButtonMount } from '../plugins/lunajam/src/ui/footerButton'
 import { PopoverController } from '../plugins/lunajam/src/ui/popover'
+import { QueueAvatarDecorator } from '../plugins/lunajam/src/ui/queueAvatars'
 import { QueueHeaderMount } from '../plugins/lunajam/src/ui/queueHeader'
 import { LunaJamSettingsView } from '../plugins/lunajam/src/ui/settings'
+import { openParticipantMenu, unmountParticipantMenu } from '../plugins/lunajam/src/ui/participantMenu'
 import {
   MediaItem,
   getDispatched,
@@ -90,7 +92,15 @@ const sampleRoom: RoomState = {
 
 type QueueItem = RoomState['queue'][number]
 
-const NAVIGATION = new Set(['router/PUSH', 'content/LOAD_ARTIST'])
+const NAVIGATION = new Set(['router/PUSH', 'content/LOAD_ARTIST', 'content/LOAD_ALBUM'])
+
+const hoverLabel = () => document.querySelector<HTMLElement>('.lj-tip')
+
+async function wait(ms: number): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms))
+  })
+}
 
 function queueItem(
   uid: string,
@@ -219,7 +229,7 @@ describe('adapters/tidaluna UI DOM components', () => {
     })
     await flushUi()
 
-    expect(queueCard!.textContent).toContain('TIDAL')
+    expect(queueCard!.textContent).not.toContain('TIDAL')
     expect(queueCard!.textContent).toContain('Spotify')
     expect(queueCard!.textContent).not.toContain('—')
 
@@ -250,7 +260,7 @@ describe('adapters/tidaluna UI DOM components', () => {
   async function openArtistPages(queue: QueueItem[]): Promise<{
     links: () => HTMLButtonElement[]
     link: (title: string, name: string) => HTMLButtonElement
-    press: (link: HTMLButtonElement) => Promise<Array<{ type: string; payload: unknown }>>
+    press: (link: HTMLElement) => Promise<Array<{ type: string; payload: unknown }>>
     selectTrack: ReturnType<typeof vi.fn>
     dialog: HTMLElement
   }> {
@@ -285,7 +295,7 @@ describe('adapters/tidaluna UI DOM components', () => {
         (candidate) => candidate.textContent === name,
       )!
     }
-    const press = async (link: HTMLButtonElement) => {
+    const press = async (link: HTMLElement) => {
       const mark = getDispatched().length
       await act(async () => {
         link.click()
@@ -311,7 +321,7 @@ describe('adapters/tidaluna UI DOM components', () => {
     ])
 
     expect(links().map((l) => l.textContent)).toEqual(['Alpha', 'Beta'])
-    expect(link('Aurora', 'Alpha').closest('.lj-mini-artist')!.textContent).toBe('Alpha, Beta · TIDAL')
+    expect(link('Aurora', 'Alpha').closest('.lj-mini-artist')!.textContent).toBe('Alpha, Beta')
 
     expect(await press(link('Aurora', 'Alpha'))).toEqual([
       { type: 'content/LOAD_ARTIST', payload: { artistId: 11 } },
@@ -327,7 +337,7 @@ describe('adapters/tidaluna UI DOM components', () => {
     const row = link('Aurora', 'Beta').closest('.lj-mini-row')!
     const pick = row.querySelector<HTMLButtonElement>('.lj-mini-pick')!
     const named = pick.getAttribute('aria-labelledby')!.split(' ').map((id) => document.getElementById(id)!.textContent)
-    expect(named).toEqual(['Aurora', 'Alpha, Beta · TIDAL'])
+    expect(named).toEqual(['Aurora', 'Alpha, Beta'])
     act(() => {
       pick.click()
     })
@@ -376,6 +386,8 @@ describe('adapters/tidaluna UI DOM components', () => {
     ])
     expect(loaded()).toEqual(new Set([445566]))
 
+    expect(link('Drift', 'Lumen').closest('.lj-mini-artist')!.textContent).toBe('Lumen · Spotify')
+
     expect(await press(link('Drift', 'Lumen'))).toEqual([
       { type: 'router/PUSH', payload: { pathname: '/search', search: '?q=Lumen', replace: false } },
     ])
@@ -385,13 +397,226 @@ describe('adapters/tidaluna UI DOM components', () => {
       { type: 'content/LOAD_ARTIST', payload: { artistId: 66 } },
       { type: 'router/PUSH', payload: { pathname: '/artist/66', search: '', replace: false } },
     ])
-    expect(link('Ember', 'Rae, Sol').closest('.lj-mini-artist')!.textContent).toBe('Rae, Sol · TIDAL')
+    expect(link('Ember', 'Rae, Sol').closest('.lj-mini-artist')!.textContent).toBe('Rae, Sol')
 
     expect(await press(link('Undertow', 'Ren'))).toEqual([
       { type: 'router/PUSH', payload: { pathname: '/search', search: '?q=Ren', replace: false } },
     ])
     expect(loaded()).toEqual(new Set([445566, 778899, 990011]))
     fromId.mockRestore()
+  })
+
+  it('names the album over a queue cover and opens the album page when the cover is clicked', async () => {
+    setFakeMediaItems({
+      '112233': { title: 'Aurora', album: { id: 501, title: 'Aurora EP', cover: 'abc' } },
+    })
+    setFakeRemoteTracks({
+      '445566': { artists: [{ name: 'Lumen' }], album: { id: 502, title: 'Night Drive' } },
+    })
+    const fromId = vi.spyOn(MediaItem, 'fromId')
+    const { link, press, selectTrack, dialog } = await openArtistPages([
+      { ...queueItem('t-1', 'Aurora', 'Alpha', { tidal: '112233' }), album: 'Aurora LP' },
+      { ...queueItem('t-2', 'Night Drive', 'Lumen', { tidal: '445566' }), album: 'Night Drive' },
+      { ...queueItem('t-3', 'Drift', 'Lumen', { spotify: '6rqhFgbbKwnb9MLmUQDhG6' }), album: 'Drift EP' },
+      queueItem('t-4', 'Ember', 'Kai', { tidal: '778899' }),
+    ])
+    const covers = () => Array.from(dialog.querySelectorAll<HTMLElement>('.lj-mini-cover'))
+
+    expect(covers().map((cover) => cover.tagName)).toEqual(['BUTTON', 'BUTTON', 'BUTTON', 'SPAN'])
+    expect(covers()[0]!.getAttribute('aria-label')).toBe('Album Aurora EP')
+    expect(covers()[3]!.getAttribute('aria-hidden')).toBe('true')
+
+    act(() => {
+      covers()[0]!.focus()
+    })
+    await wait(20)
+    expect(hoverLabel()?.textContent).toBe('Aurora EP')
+
+    covers()[1]!.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+    expect(hoverLabel()).toBeNull()
+    await wait(400)
+    expect(hoverLabel()?.textContent).toBe('Night Drive')
+    covers()[1]!.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }))
+    expect(hoverLabel()).toBeNull()
+
+    expect(await press(covers()[0]!)).toEqual([
+      { type: 'content/LOAD_ALBUM', payload: { albumId: 501 } },
+      { type: 'router/PUSH', payload: { pathname: '/album/501', search: '', replace: false } },
+    ])
+    expect(fromId).not.toHaveBeenCalled()
+
+    expect(await press(covers()[1]!)).toEqual([
+      { type: 'content/LOAD_ALBUM', payload: { albumId: 502 } },
+      { type: 'router/PUSH', payload: { pathname: '/album/502', search: '', replace: false } },
+    ])
+
+    expect(await press(covers()[2]!)).toEqual([
+      { type: 'router/PUSH', payload: { pathname: '/search', search: '?q=Drift%20EP', replace: false } },
+    ])
+    expect(hoverLabel()).toBeNull()
+    expect(selectTrack).not.toHaveBeenCalled()
+
+    act(() => {
+      link('Ember', 'Kai').closest('.lj-mini-row')!.querySelector<HTMLButtonElement>('.lj-mini-pick')!.click()
+    })
+    expect(selectTrack).toHaveBeenCalledWith(3)
+    fromId.mockRestore()
+  })
+
+  it('names the listener who added a track above the queue avatar, and drops the label when the avatar goes away', async () => {
+    document.querySelector('[data-test="playqueue"]')!.insertAdjacentHTML(
+      'beforeend',
+      '<div data-test="playqueue-item" data-test-media-item-id="112233"><span>Aurora</span><span data-test="duration">3:15</span></div>',
+    )
+    const session = new SessionClient()
+    new QueueAvatarDecorator(unloads, session, {
+      trackByNativeUid: () => undefined,
+      trackByRoomUid: () => undefined,
+      getTidalIdForTrack: (track) => track?.ids?.tidal ?? null,
+    })
+    unloads.add(() => session.dispose())
+    act(() => {
+      setSessionRoom(session, { ...sampleRoom, queue: [queueItem('t-1', 'Aurora', 'Alpha', { tidal: '112233' })] }, null)
+    })
+
+    const avatar = document.querySelector<HTMLButtonElement>('.lj-track-avatar')!
+    expect(avatar.closest('[data-test="playqueue-item"]')).not.toBeNull()
+    expect(avatar.getAttribute('aria-label')).toBe('Added by Snowie')
+    expect(avatar.hasAttribute('data-tooltip')).toBe(false)
+
+    avatar.dispatchEvent(new MouseEvent('mouseenter'))
+    expect(hoverLabel()).toBeNull()
+    await wait(400)
+    expect(hoverLabel()?.textContent).toBe('Added by Snowie')
+
+    avatar.dispatchEvent(new MouseEvent('mouseleave'))
+    expect(hoverLabel()).toBeNull()
+
+    avatar.focus()
+    await wait(20)
+    expect(hoverLabel()?.textContent).toBe('Added by Snowie')
+    avatar.remove()
+    await wait(300)
+    expect(hoverLabel()).toBeNull()
+  })
+
+  it('enlarges the invite QR code on tap and closes it on Escape, a tap or the backdrop, without closing the popover', async () => {
+    const session = new SessionClient()
+    const popover = new PopoverController({
+      session,
+      onStartJam: vi.fn(),
+      onJoinJam: vi.fn(),
+      onSelectTrack: vi.fn(),
+    })
+    unloads.add(() => popover.unmount())
+    unloads.add(() => session.dispose())
+
+    act(() => {
+      popover.open(document.querySelector('[data-test="request-queue-button"]'))
+    })
+    await flushUi()
+    act(() => {
+      setSessionRoom(session, sampleRoom, null)
+    })
+    await flushUi()
+
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-label="LunaJam"]')!
+    act(() => {
+      Array.from(dialog.querySelectorAll<HTMLButtonElement>('button'))
+        .find((b) => b.textContent?.includes('Invite'))!
+        .click()
+    })
+    await flushUi()
+
+    const frame = dialog.querySelector<HTMLButtonElement>('button.lj-qr-frame')!
+    expect(frame.getAttribute('aria-label')).toBe('Enlarge QR code')
+    expect(frame.getAttribute('aria-expanded')).toBe('false')
+    expect(frame.querySelector('img')).not.toBeNull()
+    const overlay = () => document.querySelector<HTMLElement>('.lj-modal-layer')
+
+    act(() => {
+      frame.click()
+    })
+    await flushUi()
+
+    const big = overlay()!.querySelector<HTMLImageElement>('.lj-qr-big-frame img')!
+    expect(big.getAttribute('width')).toBe('240')
+    expect(big.src).toBe(frame.querySelector('img')!.src)
+    expect(overlay()!.querySelector('[role="dialog"]')?.getAttribute('aria-modal')).toBe('true')
+    expect(overlay()!.textContent).toContain('ABCD-EFGH')
+    expect(overlay()!.textContent).toContain('https://jam.sn0w13.de/join/ABCD-EFGH')
+    expect(frame.getAttribute('aria-expanded')).toBe('true')
+    expect(document.activeElement).toBe(overlay()!.querySelector('.lj-qr-big-frame'))
+
+    act(() => {
+      overlay()!.querySelector('.lj-qr-big-frame')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+    })
+    expect(popover.isOpen()).toBe(true)
+
+    act(() => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+    await flushUi()
+    expect(overlay()).toBeNull()
+    expect(popover.isOpen()).toBe(true)
+    expect(frame.getAttribute('aria-expanded')).toBe('false')
+    expect(document.activeElement).toBe(frame)
+
+    act(() => {
+      frame.click()
+    })
+    await flushUi()
+    expect(overlay()).not.toBeNull()
+    act(() => {
+      overlay()!.querySelector<HTMLElement>('.lj-qr-big-frame')!.click()
+    })
+    await flushUi()
+    expect(overlay()).toBeNull()
+    expect(popover.isOpen()).toBe(true)
+
+    act(() => {
+      frame.click()
+    })
+    await flushUi()
+    act(() => {
+      overlay()!.querySelector<HTMLElement>('.lj-modal-backdrop')!.click()
+    })
+    await flushUi()
+    expect(overlay()).toBeNull()
+    expect(popover.isOpen()).toBe(true)
+    expect(document.activeElement).toBe(frame)
+  })
+
+  it('leaves the platform out of the participant menu subtitle for TIDAL listeners', async () => {
+    const session = new SessionClient()
+    unloads.add(() => session.dispose())
+    act(() => {
+      setSessionRoom(session, sampleRoom, null)
+    })
+    const anchor = document.querySelector<HTMLElement>('[data-test="request-queue-button"]')!
+    const subtitle = () => document.querySelector('.lj-ctx-sub')?.textContent
+
+    act(() => {
+      openParticipantMenu({ anchor, target: sampleRoom.participants[1]!, session })
+    })
+    await flushUi()
+    expect(subtitle()).toBe('Guest · Spotify')
+
+    act(() => {
+      openParticipantMenu({ anchor, target: sampleRoom.participants[0]!, session })
+    })
+    await flushUi()
+    expect(subtitle()).toBe('Host')
+
+    act(() => {
+      setSessionRoom(session, { ...sampleRoom, participants: [sampleRoom.participants[0]!, { ...sampleRoom.participants[1]!, canAddTracks: false }] }, null)
+      openParticipantMenu({ anchor, target: sampleRoom.participants[1]!, session })
+    })
+    await flushUi()
+    expect(subtitle()).toBe('Guest · Spotify · Add off')
+    act(() => {
+      unmountParticipantMenu()
+    })
   })
 
   it('updates per-device audio latency trim from LunaJamSettingsView without em dashes', async () => {
@@ -667,6 +892,8 @@ describe('adapters/tidaluna UI DOM components', () => {
     expect(folds[1]!.classList.contains('is-open')).toBe(true)
     expect(clips[1]!.hasAttribute('inert')).toBe(false)
     expect(clips[1]!.textContent).toContain('Listeners (2)')
+    expect(clips[1]!.textContent).toContain('· Spotify')
+    expect(clips[1]!.textContent).not.toContain('· TIDAL')
 
     act(() => {
       Array.from(openRow().querySelectorAll<HTMLButtonElement>('.lj-segment-btn'))
@@ -725,5 +952,45 @@ describe('adapters/tidaluna UI DOM components', () => {
     } finally {
       window.matchMedia = matchMedia
     }
+  })
+
+  it('closes the participant menu on Escape and leaves the popover open for the next Escape', async () => {
+    const session = new SessionClient()
+    const popover = new PopoverController({
+      session,
+      onStartJam: vi.fn(),
+      onJoinJam: vi.fn(),
+      onSelectTrack: vi.fn(),
+    })
+    unloads.add(() => popover.unmount())
+    unloads.add(() => session.dispose())
+
+    act(() => {
+      popover.open(document.querySelector('[data-test="request-queue-button"]'))
+    })
+    await flushUi()
+    act(() => {
+      setSessionRoom(session, sampleRoom, null)
+    })
+    await flushUi()
+    act(() => {
+      openParticipantMenu({ anchor: document.body, target: sampleRoom.participants[1]!, session })
+    })
+    await flushUi()
+    const pressEscape = async () => {
+      act(() => {
+        document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      })
+      await wait(260)
+    }
+
+    expect(document.querySelector('.lj-ctx-layer')).not.toBeNull()
+    await pressEscape()
+    expect(document.querySelector('.lj-ctx-layer')).toBeNull()
+    expect(popover.isOpen()).toBe(true)
+    expect(document.querySelector('[role="dialog"][aria-label="LunaJam"]')).not.toBeNull()
+
+    await pressEscape()
+    expect(popover.isOpen()).toBe(false)
   })
 })

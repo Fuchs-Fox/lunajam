@@ -3,6 +3,8 @@ import {
   MAX_QUEUE_TRACKS,
   ROOM_CODE_ALPHABET,
   ROOM_CODE_LENGTH,
+  cleanPeerId,
+  decodeServerMsg,
   normalizeCode,
   type AudioMode,
   type CanonicalTrack,
@@ -10,6 +12,7 @@ import {
   type ClientMsg,
   type Participant,
   type ParticipantProfile,
+  type PlatformKey,
   type PlaybackAnchor,
   type QueuePatchOp,
   type RoomState,
@@ -38,7 +41,10 @@ interface RoomRecord {
   allowGuestAdd: boolean
   participants: Map<string, Participant>
   peerIp: Map<string, string>
+  peerIds: Map<string, string>
   bannedIps: Set<string>
+  bannedPeers: Set<string>
+  knownPeers: Set<string>
   queue: CanonicalTrack[]
   queueRev: number
   currentIndex: number
@@ -46,6 +52,20 @@ interface RoomRecord {
   graceTimer: ReturnType<typeof setTimeout> | null
   lastActivityAt: number
 }
+
+interface RoomSnapshot {
+  state: RoomState
+  hostToken: string
+  bannedIps: string[]
+  bannedPeers: string[]
+  knownPeers: string[]
+  lastActivityAt: number
+}
+
+const SAVE_DELAY_MS = 500
+const MAX_KNOWN_PEERS = 1000
+const HOST_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/
+const BANNED_IP_RE = /^[0-9a-f:.]{3,45}$/i
 
 export interface HubTransport {
   send(cid: string, msg: ServerMsg): void
@@ -63,7 +83,17 @@ function randomRoomCode(isTaken: (c: string) => boolean): string {
     }
     if (!isTaken(code)) return code
   }
-  return crypto.randomUUID().replace(/-/g, '').slice(0, ROOM_CODE_LENGTH).toUpperCase()
+  throw new Error('No free room code found')
+}
+
+function adderProfile(participant: Participant): ParticipantProfile {
+  return {
+    cid: participant.cid,
+    name: participant.name,
+    avatarUrl: participant.avatarUrl,
+    platform: participant.platform,
+    ...(participant.profileUrl ? { profileUrl: participant.profileUrl } : {}),
+  }
 }
 
 function safeTokenEqual(a: string, b: string): boolean {
@@ -85,15 +115,116 @@ export class RoomManager {
   private readonly standbyByCode = new Map<string, string>()
   private readonly connRoom = new Map<string, string>()
   private readonly connStandby = new Map<string, string>()
+  private readonly hostSecret: Buffer
+  private readonly saves = new Map<string, ReturnType<typeof setTimeout>>()
 
   constructor(
     private readonly cfg: RelayConfig,
     private readonly store: TrackStore,
     private readonly hub: HubTransport,
-  ) {}
+  ) {
+    const savedSecret = store.getMeta('hostSecret')
+    if (savedSecret && savedSecret.length === 44) {
+      this.hostSecret = Buffer.from(savedSecret, 'base64')
+    } else {
+      this.hostSecret = crypto.randomBytes(32)
+      store.setMeta('hostSecret', this.hostSecret.toString('base64'))
+    }
+    for (const row of store.loadRooms()) this.restoreRoom(row.code, row.data)
+  }
 
   roomCount(): number {
     return this.rooms.size
+  }
+
+  private trackPeer(room: RoomRecord, cid: string, peerId: string | undefined): void {
+    if (!peerId) return
+    room.peerIds.set(cid, peerId)
+    if (room.knownPeers.has(peerId) || room.knownPeers.size >= MAX_KNOWN_PEERS) return
+    room.knownPeers.add(peerId)
+    this.saveRoom(room)
+  }
+
+  private saveRoom(room: RoomRecord): void {
+    if (this.saves.has(room.code)) return
+    this.saves.set(
+      room.code,
+      setTimeout(() => {
+        this.saves.delete(room.code)
+        this.writeRoom(room)
+      }, SAVE_DELAY_MS),
+    )
+  }
+
+  private writeRoom(room: RoomRecord): void {
+    if (!this.rooms.has(room.code)) return
+    const snapshot: RoomSnapshot = {
+      state: { ...this.toPublicState(room), participants: [] },
+      hostToken: room.hostToken,
+      bannedIps: [...room.bannedIps],
+      bannedPeers: [...room.bannedPeers],
+      knownPeers: [...room.knownPeers],
+      lastActivityAt: room.lastActivityAt,
+    }
+    this.store.saveRoom(room.code, JSON.stringify(snapshot))
+  }
+
+  flush(): void {
+    for (const [code, timer] of this.saves) {
+      clearTimeout(timer)
+      this.saves.delete(code)
+      const room = this.rooms.get(code)
+      if (room) this.writeRoom(room)
+    }
+  }
+
+  private restoreRoom(code: string, data: string): void {
+    let keep = false
+    try {
+      const saved = JSON.parse(data) as Partial<RoomSnapshot>
+      const msg = decodeServerMsg(
+        JSON.stringify({ v: 3, t: 'room.state', state: { ...(saved.state as RoomState), participants: [] } }),
+      )
+      if (!msg || msg.t !== 'room.state' || msg.state.code !== code || this.isCodeTaken(code)) return
+      if (typeof saved.hostToken !== 'string' || !HOST_TOKEN_RE.test(saved.hostToken)) return
+      if (this.rooms.size >= this.cfg.maxRooms) return
+      const lastActivityAt = saved.lastActivityAt
+      if (typeof lastActivityAt !== 'number' || Date.now() - lastActivityAt > this.cfg.roomTtlMs) return
+
+      const strings = (raw: unknown, test: (value: string) => boolean): string[] =>
+        Array.isArray(raw) ? raw.filter((value): value is string => typeof value === 'string' && test(value)) : []
+      const state = msg.state
+      const room: RoomRecord = {
+        code,
+        hostCid: state.hostCid,
+        hostToken: saved.hostToken,
+        allowGuestControl: state.allowGuestControl,
+        allowGuestAdd: state.allowGuestAdd,
+        participants: new Map(),
+        peerIp: new Map(),
+        peerIds: new Map(),
+        bannedIps: new Set(strings(saved.bannedIps, (value) => BANNED_IP_RE.test(value))),
+        bannedPeers: new Set(strings(saved.bannedPeers, (value) => cleanPeerId(value) !== undefined)),
+        knownPeers: new Set(strings(saved.knownPeers, (value) => cleanPeerId(value) !== undefined)),
+        queue: state.queue,
+        queueRev: state.queueRev,
+        currentIndex: state.currentIndex,
+        anchor: state.anchor,
+        graceTimer: null,
+        lastActivityAt,
+      }
+      this.rooms.set(code, room)
+      room.graceTimer = setTimeout(() => {
+        room.graceTimer = null
+        if (this.rooms.get(code) === room) this.destroyRoom(room, 'host_left')
+      }, this.cfg.hostGraceMs)
+      room.graceTimer.unref()
+      keep = true
+    } catch {
+      keep = false
+    } finally {
+      if (!keep) this.store.deleteRoom(code)
+    }
   }
 
   private hydrateTrack(input: CanonicalTrackInput, addedBy: ParticipantProfile): CanonicalTrack {
@@ -142,6 +273,10 @@ export class RoomManager {
     this.hub.send(cid, { v: 3, t: 'error', code, message })
   }
 
+  private tokenFor(code: string): string {
+    return crypto.createHmac('sha256', this.hostSecret).update(code).digest('base64url')
+  }
+
   private isCodeTaken = (code: string): boolean => {
     return this.rooms.has(code) || this.standbyByCode.has(code)
   }
@@ -162,6 +297,12 @@ export class RoomManager {
       clearTimeout(room.graceTimer)
       room.graceTimer = null
     }
+    const pending = this.saves.get(room.code)
+    if (pending) {
+      clearTimeout(pending)
+      this.saves.delete(room.code)
+    }
+    this.store.deleteRoom(room.code)
     this.rooms.delete(room.code)
     for (const cid of room.participants.keys()) {
       this.connRoom.delete(cid)
@@ -169,7 +310,7 @@ export class RoomManager {
     }
   }
 
-  resolveSummary(rawToken: string, promoteStandby: boolean): RoomSummary | null {
+  resolveSummary(rawToken: string): RoomSummary | null {
     const token = rawToken.trim()
     if (!token) return null
 
@@ -181,20 +322,6 @@ export class RoomManager {
     }
 
     if (sb) {
-      if (promoteStandby) {
-        const room = this.promoteStandby(sb)
-        if (room) {
-          const cur = room.queue[room.currentIndex]
-          return {
-            kind: 'room',
-            token: room.code,
-            code: room.code,
-            hostName: room.participants.get(room.hostCid)?.name ?? sb.profile.name,
-            participantCount: room.participants.size,
-            ...(cur ? { trackTitle: cur.title, trackArtist: cur.artist, ...(cur.coverUrl ? { coverUrl: cur.coverUrl } : {}) } : {}),
-          }
-        }
-      }
       return {
         kind: 'standby',
         token: sb.standbyId,
@@ -240,7 +367,7 @@ export class RoomManager {
 
     const hostProfile: ParticipantProfile = { ...sb.profile, cid: sb.hostCid }
     const queue = sb.track ? [this.hydrateTrack(sb.track, hostProfile)] : []
-    const hostToken = crypto.randomBytes(24).toString('base64url')
+    const hostToken = this.tokenFor(sb.code)
     const now = Date.now()
 
     const room: RoomRecord = {
@@ -262,7 +389,10 @@ export class RoomManager {
         ],
       ]),
       peerIp: new Map(),
+      peerIds: new Map(),
       bannedIps: new Set(),
+      bannedPeers: new Set(),
+      knownPeers: new Set(),
       queue,
       queueRev: 1,
       currentIndex: queue.length > 0 ? 0 : -1,
@@ -281,6 +411,7 @@ export class RoomManager {
 
     this.rooms.set(room.code, room)
     this.connRoom.set(sb.hostCid, room.code)
+    this.saveRoom(room)
     this.hub.send(sb.hostCid, {
       v: 3,
       t: 'standby.promoted',
@@ -380,6 +511,7 @@ export class RoomManager {
     if (msg.code && msg.hostToken) {
       const existing = this.rooms.get(msg.code)
       if (existing && safeTokenEqual(existing.hostToken, msg.hostToken)) {
+        if (this.connRoom.get(cid) !== existing.code) this.leaveRoom(cid)
         if (existing.graceTimer) {
           clearTimeout(existing.graceTimer)
           existing.graceTimer = null
@@ -412,6 +544,7 @@ export class RoomManager {
           hostToken: existing.hostToken,
         })
         this.broadcastRoom(existing, { v: 3, t: 'room.state', state }, cid)
+        this.saveRoom(existing)
         return
       }
     }
@@ -422,8 +555,12 @@ export class RoomManager {
       return
     }
 
-    const code = randomRoomCode(this.isCodeTaken)
-    const hostToken = crypto.randomBytes(24).toString('base64url')
+    const requested =
+      msg.code && msg.hostToken && !this.isCodeTaken(msg.code) && safeTokenEqual(msg.hostToken, this.tokenFor(msg.code))
+        ? msg.code
+        : undefined
+    const code = requested ?? randomRoomCode(this.isCodeTaken)
+    const hostToken = this.tokenFor(code)
     const hostProfile: ParticipantProfile = { ...msg.profile, cid }
     const queue = msg.queue.slice(0, MAX_QUEUE_TRACKS).map((t) => this.hydrateTrack(t, hostProfile))
     const currentIndex = clampIndex(msg.currentIndex, queue.length)
@@ -448,7 +585,10 @@ export class RoomManager {
         ],
       ]),
       peerIp: new Map(),
+      peerIds: new Map(),
       bannedIps: new Set(),
+      bannedPeers: new Set(),
+      knownPeers: new Set(),
       queue,
       queueRev: 1,
       currentIndex,
@@ -461,6 +601,7 @@ export class RoomManager {
 
     this.rooms.set(code, room)
     this.connRoom.set(cid, code)
+    this.saveRoom(room)
     this.hub.send(cid, {
       v: 3,
       t: 'room.joined',
@@ -485,16 +626,29 @@ export class RoomManager {
     }
 
     const ip = this.hub.peerIp(cid)
-    if (ip && room.bannedIps.has(ip)) {
-      this.sendError(cid, 'room_banned', 'You were removed from this session')
-      return
+    const peerId = msg.peerId
+    const isHost = room.hostCid === cid
+    if (!isHost) {
+      if (peerId && room.bannedPeers.has(peerId)) {
+        this.sendError(cid, 'room_banned', 'You were removed from this session')
+        return
+      }
+      if (ip && room.bannedIps.has(ip) && !(peerId && room.knownPeers.has(peerId))) {
+        this.sendError(
+          cid,
+          'room_banned',
+          peerId ? 'This network address was removed from this session' : 'You were removed from this session',
+        )
+        return
+      }
     }
     if (room.participants.size >= this.cfg.maxParticipants && !room.participants.has(cid)) {
       this.sendError(cid, 'room_full', 'Session is full')
       return
     }
 
-    if (room.hostCid === cid) {
+    if (isHost) {
+      if (this.connRoom.get(cid) !== room.code) this.leaveRoom(cid)
       if (room.graceTimer) {
         clearTimeout(room.graceTimer)
         room.graceTimer = null
@@ -523,6 +677,7 @@ export class RoomManager {
       if (ip) room.peerIp.set(cid, ip)
       room.lastActivityAt = Date.now()
       this.connRoom.set(cid, room.code)
+      this.trackPeer(room, cid, peerId)
 
       const state = this.toPublicState(room)
       this.hub.send(cid, { v: 3, t: 'room.joined', role: 'host', state, hostToken: room.hostToken })
@@ -543,6 +698,7 @@ export class RoomManager {
     if (ip) room.peerIp.set(cid, ip)
     room.lastActivityAt = Date.now()
     this.connRoom.set(cid, room.code)
+    this.trackPeer(room, cid, peerId)
 
     const state = this.toPublicState(room)
     this.hub.send(cid, { v: 3, t: 'room.joined', role: 'guest', state })
@@ -574,13 +730,17 @@ export class RoomManager {
 
     const targetIp = room.peerIp.get(targetCid) ?? this.hub.peerIp(targetCid)
     if (targetIp) room.bannedIps.add(targetIp)
+    const targetPeer = room.peerIds.get(targetCid)
+    if (targetPeer) room.bannedPeers.add(targetPeer)
 
     room.participants.delete(targetCid)
     room.peerIp.delete(targetCid)
+    room.peerIds.delete(targetCid)
     this.connRoom.delete(targetCid)
     this.hub.send(targetCid, { v: 3, t: 'room.ended', reason: 'banned' })
 
     this.broadcastRoom(room, { v: 3, t: 'room.state', state: this.toPublicState(room) })
+    this.saveRoom(room)
   }
 
   private handleKickAll(cid: string): void {
@@ -591,6 +751,7 @@ export class RoomManager {
       if (peerCid === room.hostCid) continue
       room.participants.delete(peerCid)
       room.peerIp.delete(peerCid)
+      room.peerIds.delete(peerCid)
       this.connRoom.delete(peerCid)
       this.hub.send(peerCid, { v: 3, t: 'room.ended', reason: 'kicked_all' })
     }
@@ -603,6 +764,7 @@ export class RoomManager {
     if (allowGuestControl !== undefined) found.room.allowGuestControl = allowGuestControl
     if (allowGuestAdd !== undefined) found.room.allowGuestAdd = allowGuestAdd
     this.broadcastRoom(found.room, { v: 3, t: 'room.state', state: this.toPublicState(found.room) })
+    this.saveRoom(found.room)
   }
 
   private handleMemberPermission(cid: string, targetCid: string, canAddTracks: boolean): void {
@@ -619,6 +781,7 @@ export class RoomManager {
     if (!found) return
     found.participant.audioMode = audioMode
     if (syncProfile) found.participant.syncProfile = syncProfile
+    if (audioMode === 'speaker') delete found.participant.telemetry
     this.broadcastRoom(found.room, { v: 3, t: 'room.state', state: this.toPublicState(found.room) })
   }
 
@@ -638,6 +801,7 @@ export class RoomManager {
     if (!found || found.room.hostCid !== cid) return
     found.room.anchor = anchor
     this.broadcastRoom(found.room, { v: 3, t: 'anchor.broadcast', anchor }, cid)
+    this.saveRoom(found.room)
   }
 
   private handleQueueOp(
@@ -667,13 +831,7 @@ export class RoomManager {
           return
         }
         const remaining = MAX_QUEUE_TRACKS - room.queue.length
-        const added = msg.tracks.slice(0, remaining).map((t) => this.hydrateTrack(t, {
-          cid: participant.cid,
-          name: participant.name,
-          avatarUrl: participant.avatarUrl,
-          platform: participant.platform,
-          ...(participant.profileUrl ? { profileUrl: participant.profileUrl } : {}),
-        }))
+        const added = msg.tracks.slice(0, remaining).map((t) => this.hydrateTrack(t, adderProfile(participant)))
         if (added.length === 0) return
 
         if (msg.insert === 'next' && room.currentIndex >= 0 && room.currentIndex < room.queue.length) {
@@ -761,13 +919,13 @@ export class RoomManager {
           this.sendError(cid, 'forbidden', 'Only host can replace full queue')
           return
         }
-        const hostProfile: ParticipantProfile = {
-          cid: participant.cid,
-          name: participant.name,
-          avatarUrl: participant.avatarUrl,
-          platform: participant.platform,
+        const adders = new Map(room.queue.map((t) => [t.uid, t.addedBy] as const))
+        const hostProfile = adderProfile(participant)
+        const adderOf = (uid: string): ParticipantProfile => {
+          const before = adders.get(uid)
+          return !before || before.cid === participant.cid ? hostProfile : before
         }
-        room.queue = msg.queue.slice(0, MAX_QUEUE_TRACKS).map((t) => this.hydrateTrack(t, hostProfile))
+        room.queue = msg.queue.slice(0, MAX_QUEUE_TRACKS).map((t) => this.hydrateTrack(t, adderOf(t.uid)))
         room.currentIndex = clampIndex(msg.currentIndex, room.queue.length)
         op = { kind: 'replace', queue: room.queue, currentIndex: room.currentIndex }
         break
@@ -777,6 +935,7 @@ export class RoomManager {
     if (!op) return
     room.queueRev += 1
     this.broadcastRoom(room, { v: 3, t: 'queue.patch', rev: room.queueRev, op })
+    this.saveRoom(room)
   }
 
   private handleTrackEnrich(cid: string, patch: Extract<ClientMsg, { t: 'track.enrich' }>['patch']): void {
@@ -793,16 +952,35 @@ export class RoomManager {
     )
     if (!target) return
 
-    if (patch.isrc && !target.isrc) target.isrc = patch.isrc
-    if (patch.ids) target.ids = { ...patch.ids, ...target.ids }
+    let changed = false
+    if (patch.isrc && !target.isrc) {
+      target.isrc = patch.isrc
+      changed = true
+    }
+    if (patch.ids && Object.keys(patch.ids).some((key) => !target.ids[key as PlatformKey])) {
+      target.ids = { ...patch.ids, ...target.ids }
+      changed = true
+    }
     if (patch.durationMs && patch.durationMs > 0 && target.durationMs === 0) {
       target.durationMs = patch.durationMs
+      changed = true
     }
-    if (patch.coverUrl && !target.coverUrl) target.coverUrl = patch.coverUrl
-    if (patch.previewUrl && !target.previewUrl) target.previewUrl = patch.previewUrl
-    if (isHost && patch.mediaOffsetMs !== undefined) target.mediaOffsetMs = patch.mediaOffsetMs
-
-    this.broadcastRoom(room, { v: 3, t: 'track.updated', track: target })
+    if (patch.coverUrl && !target.coverUrl) {
+      target.coverUrl = patch.coverUrl
+      changed = true
+    }
+    if (patch.previewUrl && !target.previewUrl) {
+      target.previewUrl = patch.previewUrl
+      changed = true
+    }
+    if (isHost && patch.mediaOffsetMs !== undefined && target.mediaOffsetMs !== patch.mediaOffsetMs) {
+      target.mediaOffsetMs = patch.mediaOffsetMs
+      changed = true
+    }
+    if (changed) {
+      this.broadcastRoom(room, { v: 3, t: 'track.updated', track: target })
+      this.saveRoom(room)
+    }
   }
 
   private handlePeerTelemetry(
@@ -850,9 +1028,10 @@ export class RoomManager {
 
     room.participants.delete(cid)
     room.peerIp.delete(cid)
+    room.peerIds.delete(cid)
 
     if (cid === room.hostCid) {
-      if (room.participants.size === 0 || this.cfg.hostGraceMs <= 0) {
+      if (room.participants.size === 0) {
         this.destroyRoom(room, 'host_left')
         return
       }

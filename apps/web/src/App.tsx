@@ -41,8 +41,12 @@ function initialJoinTokenFromUrl(): string {
   if (typeof window === 'undefined') return ''
   const path = window.location.pathname
   if (path.startsWith('/join/')) {
-    const seg = decodeURIComponent(path.slice('/join/'.length)).split('/')[0] ?? ''
-    return seg
+    const raw = path.slice('/join/'.length).split('/')[0] ?? ''
+    try {
+      return decodeURIComponent(raw)
+    } catch {
+      return raw
+    }
   }
   return ''
 }
@@ -102,6 +106,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
 
   const [copiedField, setCopiedField] = useState<'code' | 'link' | null>(null)
   const [qrOpen, setQrOpen] = useState(false)
+  const [scrubMs, setScrubMs] = useState<number | null>(null)
   const autoHandoffFired = useRef(false)
 
   useEffect(() => {
@@ -157,6 +162,10 @@ export function App({ client: injectedClient }: AppProps = {}) {
       let starter: CanonicalTrackInput | null = null
       if (starterQuery.trim()) {
         starter = await client.resolveTrack(starterQuery)
+        if (!starter) {
+          setResolveFeedback('No matching track found for this query or URL.')
+          return
+        }
       }
       await client.createRoom({
         allowGuestControl,
@@ -194,6 +203,15 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const canControl = Boolean(room && (isHost || room.allowGuestControl))
   const currentTrack = room && room.currentIndex >= 0 ? room.queue[room.currentIndex] : undefined
   const formattedCode = room ? formatCode(room.code) : ''
+  const audioBlocked = snap.audioMode === 'synced' && snap.audioStatus === 'autoplay-blocked'
+  const showPause = Boolean(room?.anchor.playing) && !audioBlocked
+  const scrubMax = Math.max(1000, snap.durationMs || 1000)
+
+  const commitScrub = () => {
+    if (scrubMs === null) return
+    client.seekTo(scrubMs)
+    setScrubMs(null)
+  }
 
   return (
     <div className="ej-shell">
@@ -406,6 +424,11 @@ export function App({ client: injectedClient }: AppProps = {}) {
                     onChange={(e) => setStarterQuery(e.target.value)}
                     placeholder="https://open.spotify.com/track/... or Daft Punk Discovery"
                   />
+                  {resolveFeedback ? (
+                    <p style={{ margin: '0 0 12px', fontSize: 13, color: 'var(--led-warn)' }}>
+                      {resolveFeedback}
+                    </p>
+                  ) : null}
                 </div>
 
                 <label className="ej-toggle-row">
@@ -528,13 +551,15 @@ export function App({ client: injectedClient }: AppProps = {}) {
                     type="range"
                     className="ej-range"
                     min={0}
-                    max={Math.max(1000, snap.durationMs || 1000)}
-                    value={Math.min(snap.positionMs, Math.max(1000, snap.durationMs || 1000))}
+                    max={scrubMax}
+                    value={scrubMs ?? Math.min(snap.positionMs, scrubMax)}
                     disabled={!canControl || !currentTrack}
-                    onChange={(e) => client.seekTo(Number(e.target.value))}
+                    onChange={(e) => setScrubMs(Number(e.target.value))}
+                    onPointerUp={commitScrub}
+                    onKeyUp={commitScrub}
                   />
                   <div className="ej-time-row">
-                    <span>{formatTimeMs(snap.positionMs, true)}</span>
+                    <span>{formatTimeMs(scrubMs ?? snap.positionMs, true)}</span>
                     <span>{formatTimeMs(snap.durationMs)}</span>
                   </div>
                 </div>
@@ -553,11 +578,11 @@ export function App({ client: injectedClient }: AppProps = {}) {
                     <button
                       type="button"
                       className="ej-btn ej-btn-primary"
-                      disabled={!canControl || !currentTrack}
-                      onClick={() => client.togglePlay()}
+                      disabled={!audioBlocked && (!canControl || !currentTrack)}
+                      onClick={() => (audioBlocked ? client.unlockAudio() : client.togglePlay())}
                     >
-                      {room.anchor.playing ? <IconPause /> : <IconPlay />}
-                      <span>{room.anchor.playing ? 'Pause' : 'Play'}</span>
+                      {showPause ? <IconPause /> : <IconPlay />}
+                      <span>{showPause ? 'Pause' : 'Play'}</span>
                     </button>
                     <button
                       type="button"

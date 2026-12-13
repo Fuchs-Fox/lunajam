@@ -1,6 +1,7 @@
 import {
   DEFAULT_HUB_URL,
   LEGACY_LUNAJAM_URL,
+  generatePeerId,
   normalizeHubUrl,
   type AudioMode,
 } from '@everything-jam/protocol'
@@ -21,19 +22,6 @@ export interface LunaJamSettings {
 }
 
 export const DEFAULT_DISCORD_CLIENT_ID = '1130698654987067493'
-
-export function generatePeerId(): string {
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-'
-  const bytes = new Uint8Array(24)
-  if (typeof globalThis.crypto?.getRandomValues === 'function') {
-    globalThis.crypto.getRandomValues(bytes)
-  } else {
-    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
-  }
-  let out = ''
-  for (let i = 0; i < bytes.length; i++) out += chars[bytes[i]! % chars.length]
-  return out
-}
 
 export const defaultSettings: LunaJamSettings = {
   serverUrl: DEFAULT_HUB_URL,

@@ -9,6 +9,7 @@ import {
   LEGACY_LUNAJAM_URL,
   decodeClientMsg,
   encodeMsg,
+  type ClientMsg,
   type ServerMsg,
 } from '@everything-jam/protocol'
 import type { RelayConfig } from './config.js'
@@ -25,9 +26,8 @@ const HTTP_RATE_MAX = 80
 const PING_INTERVAL_MS = 25_000
 const MAX_SEND_BACKLOG_BYTES = 4_194_304
 const PRUNE_INTERVAL_MS = 86_400_000
-
-const PREVIEW_BOT_RE =
-  /Discordbot|Slackbot|TelegramBot|Twitterbot|facebookexternalhit|WhatsApp|LinkedInBot|Embedly|SkypeUriPreview|Applebot/i
+const RATE_TOKEN_BYTES = 8_192
+const ROOM_STATE_REBROADCAST = new Set<ClientMsg['t']>(['room.join', 'room.mode', 'profile.update'])
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -257,6 +257,10 @@ function runSafely(what: string, run: () => void): void {
   }
 }
 
+export function rebroadcastExtra(type: ClientMsg['t'] | undefined, rateLimitPerSec: number): number {
+  return type !== undefined && ROOM_STATE_REBROADCAST.has(type) ? Math.ceil(rateLimitPerSec / 5) : 0
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown> | null> {
   return new Promise((resolve) => {
     const chunks: Buffer[] = []
@@ -266,12 +270,12 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
     req.on('data', (chunk: Buffer) => {
       if (done) return
       size += chunk.length
-      if (size > MAX_HTTP_BODY) {
-        done = true
-        req.destroy()
-        resolve(null)
-        return
-      }
+        if (size > MAX_HTTP_BODY) {
+          done = true
+          req.resume()
+          resolve(null)
+          return
+        }
       chunks.push(chunk)
     })
     req.on('end', () => {
@@ -309,6 +313,7 @@ export class JamHub {
   private readonly pingTimer: ReturnType<typeof setInterval>
   private spaIndexHtml: string | null = null
   private pruneAt = 0
+  private shuttingDown = false
 
   constructor(
     private readonly cfg: RelayConfig,
@@ -400,6 +405,7 @@ export class JamHub {
   close(): Promise<void> {
     clearInterval(this.sweepTimer)
     clearInterval(this.pingTimer)
+    this.shuttingDown = true
     for (const c of this.conns.values()) {
       try {
         c.ws.close(1001, 'Server shutting down')
@@ -410,6 +416,7 @@ export class JamHub {
     this.conns.clear()
     this.ipConnCount.clear()
     this.httpRate.clear()
+    runSafely('saving rooms', () => this.rooms.flush())
     return new Promise((resolve) => {
       this.wss.close(() => {
         this.server.close(() => resolve())
@@ -508,15 +515,17 @@ export class JamHub {
         )
         state.lastRefill = t1
       }
-      if (state.tokens < 1) {
+      const raw = typeof data === 'string' ? data : data.toString('utf8')
+      const cost = 1 + Math.floor(raw.length / RATE_TOKEN_BYTES)
+      if (state.tokens < cost) {
         this.send(cid, { v: 3, t: 'error', code: 'rate_limited', message: 'Too many messages' })
         return
       }
-      state.tokens -= 1
+      state.tokens -= cost
 
-      const raw = typeof data === 'string' ? data : data.toString('utf8')
       const msg = decodeClientMsg(raw)
       if (!msg) return
+      if (ROOM_STATE_REBROADCAST.has(msg.t)) state.tokens -= rebroadcastExtra(msg.t, this.cfg.rateLimitPerSec)
 
       if (msg.t === 'clock.ping') {
         const t2 = Date.now()
@@ -537,7 +546,7 @@ export class JamHub {
       const count = (this.ipConnCount.get(ip) ?? 1) - 1
       if (count <= 0) this.ipConnCount.delete(ip)
       else this.ipConnCount.set(ip, count)
-      runSafely('cleaning up a disconnect', () => this.rooms.onDisconnect(cid))
+      if (!this.shuttingDown) runSafely('cleaning up a disconnect', () => this.rooms.onDisconnect(cid))
     })
 
     ws.on('error', () => {
@@ -674,9 +683,7 @@ export class JamHub {
         res.writeHead(400, jsonHeaders).end(JSON.stringify({ error: 'invalid_token' }))
         return
       }
-      const ua = String(req.headers['user-agent'] ?? '')
-      const isBot = PREVIEW_BOT_RE.test(ua)
-      const summary = this.rooms.resolveSummary(token, !isBot)
+      const summary = this.rooms.resolveSummary(token)
       if (!summary) {
         res.writeHead(404, jsonHeaders).end(JSON.stringify({ error: 'not_found' }))
         return
@@ -693,9 +700,7 @@ export class JamHub {
         return
       }
       const token = safeDecodeSegment(urlPath.slice('/join/'.length))
-      const ua = String(req.headers['user-agent'] ?? '')
-      const isBot = PREVIEW_BOT_RE.test(ua)
-      const summary = token ? this.rooms.resolveSummary(token, !isBot) : null
+      const summary = token ? this.rooms.resolveSummary(token) : null
 
       const html = this.spaIndexHtml
         ? injectOgIntoSpaHtml(this.spaIndexHtml, summary, this.cfg.publicUrl, token ?? '')

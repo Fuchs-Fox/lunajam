@@ -136,7 +136,7 @@
 .lj-root .lj-ctx-item:focus-visible {
   opacity:1!important;
   outline:2px solid var(--lj-primary)!important;
-  outline-offset:2px!important;
+  outline-offset:-2px!important;
 }
 
 .lj-root .lj-btn,
@@ -167,7 +167,13 @@
   opacity:1!important;
   border-radius:9999px!important;
   outline:2px solid var(--lj-primary)!important;
-  outline-offset:2px!important;
+  outline-offset:-2px!important;
+}
+
+.lj-root .lj-btn-primary:focus-visible,
+.lj-root .lj-segment-btn.is-active:focus-visible,
+.lj-root .lj-switch.is-on:focus-visible {
+  outline-color:var(--lj-primary-ink)!important;
 }
 
 .lj-popover-layer,
@@ -322,8 +328,8 @@
 .lj-title-group {
   display:flex;
   align-items:center;
-  gap:8px;
-  min-width:0;
+  flex-wrap:wrap;
+  gap:2px 8px;
 }
 
 .lj-heading {
@@ -333,6 +339,7 @@
   line-height:1.25;
   color:var(--lj-text);
   font-variant-numeric:tabular-nums;
+  white-space:nowrap;
 }
 
 .lj-btn-group {
@@ -463,7 +470,7 @@
 
 .lj-input:focus-visible {
   outline:2px solid var(--lj-primary);
-  outline-offset:2px;
+  outline-offset:-2px;
   border-color:var(--lj-primary);
 }
 
@@ -605,18 +612,89 @@
   width:76px;
   height:76px;
   padding:4px;
+  border:0;
   border-radius:6px;
   background:#fff;
   flex-shrink:0;
   display:flex;
   align-items:center;
   justify-content:center;
+  cursor:zoom-in;
+  transition:transform var(--lj-dur-fast) var(--lj-ease-out);
+}
+
+.lj-root .lj-qr-frame:focus-visible {
+  outline:2px solid var(--lj-primary-ink)!important;
+  outline-offset:-2px!important;
+}
+
+.lj-qr-frame:hover {
+  transform:scale(1.04);
+}
+
+.lj-qr-frame:active {
+  transform:scale(.96);
 }
 
 .lj-qr-frame img {
   width:100%;
   height:100%;
   display:block;
+}
+
+.lj-modal-layer {
+  position:fixed;
+  inset:0;
+  z-index:10050;
+}
+
+.lj-modal-backdrop {
+  position:absolute;
+  inset:0;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  padding:24px;
+  background:#000000a6;
+  cursor:zoom-out;
+  animation:ljFadeIn var(--lj-dur) var(--lj-ease-out) both;
+}
+
+.lj-qr-big {
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  padding:20px 20px 16px;
+  border:1px solid var(--lj-border-strong);
+  border-radius:16px;
+  background:#141619;
+  box-shadow:0 24px 64px #00000080;
+  animation:ljPopIn var(--lj-dur-pop) var(--lj-ease-pop) both;
+}
+
+.lj-root .lj-qr-big-frame {
+  padding:12px;
+  margin-bottom:14px;
+  border:0;
+  border-radius:12px;
+  background:#fff;
+  cursor:zoom-out;
+}
+
+.lj-root .lj-qr-big-frame:focus-visible {
+  outline:2px solid var(--lj-primary-ink)!important;
+  outline-offset:-4px!important;
+}
+
+.lj-qr-big-frame img {
+  display:block;
+  width:min(240px, calc(100vw - 112px));
+  height:auto;
+}
+
+.lj-qr-big .lj-room-url {
+  max-width:min(420px, calc(100vw - 112px));
+  margin:0;
 }
 
 .lj-invite-meta {
@@ -889,9 +967,23 @@
 }
 
 .lj-root .lj-mini-pick:focus-visible,
+.lj-root button.lj-mini-cover:focus-visible {
+  outline:2px solid rgba(255, 255, 255, .88)!important;
+  outline-offset:-2px!important;
+}
+
 .lj-root .lj-mini-artist-link:focus-visible {
   outline:2px solid rgba(255, 255, 255, .88)!important;
   outline-offset:2px!important;
+}
+
+.lj-root .lj-mini-item:has(.lj-mini-pick:focus-visible) {
+  outline:2px solid rgba(255, 255, 255, .88)!important;
+  outline-offset:-2px!important;
+}
+
+.lj-root .lj-mini-item:has(.lj-mini-pick:focus-visible) .lj-mini-pick:focus-visible {
+  outline:none!important;
 }
 
 .lj-mini-cover {
@@ -901,6 +993,26 @@
   border-radius:6px;
   overflow:hidden;
   background:var(--lj-control);
+}
+
+button.lj-mini-cover {
+  position:relative;
+  z-index:1;
+  padding:0;
+  border:0;
+  background:var(--lj-control);
+  color:inherit;
+  font:inherit;
+  cursor:pointer;
+  transition:transform var(--lj-dur-fast) var(--lj-ease-out);
+}
+
+button.lj-mini-cover:hover {
+  transform:scale(1.06);
+}
+
+button.lj-mini-cover:active {
+  transform:scale(.96);
 }
 
 .lj-mini-cover img {
@@ -1015,23 +1127,36 @@
   display:block;
 }
 
-.lj-track-avatar[data-tooltip]:hover:after {
-  content:attr(data-tooltip);
-  position:absolute;
-  right:0;
-  bottom:calc(100% + 6px);
-  padding:4px 8px;
-  border-radius:6px;
-  background:#1d1f26;
-  border:1px solid rgba(255, 255, 255, .14);
-  color:#fff;
-  font-size:11px;
-  font-weight:500;
-  white-space:nowrap;
+.lj-tip-layer {
+  position:fixed;
+  inset:0;
+  z-index:10040;
   pointer-events:none;
-  box-shadow:0 8px 20px #00000073;
-  z-index:9999;
-  animation:ljFadeIn var(--lj-dur-fast) var(--lj-ease-out);
+}
+
+.lj-tip {
+  position:absolute;
+  max-width:min(320px, calc(100vw - 16px));
+  padding:5px 9px;
+  border:1px solid var(--lj-border-strong);
+  border-radius:8px;
+  background:#141619;
+  box-shadow:0 8px 24px #00000080;
+  color:var(--lj-text);
+  font-size:12px;
+  font-weight:500;
+  line-height:16px;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  opacity:0;
+  transform:translateY(3px);
+  transition:opacity var(--lj-dur-fast) var(--lj-ease-out), transform var(--lj-dur-fast) var(--lj-ease-out);
+}
+
+.lj-tip.is-open {
+  opacity:1;
+  transform:none;
 }
 
 .lj-avatar-btn {
@@ -1231,6 +1356,10 @@
   animation:ljPopOut var(--lj-dur-fast) var(--lj-ease-out) both;
 }
 
+@keyframes ljFadeIn {
+  from{opacity:0}to{opacity:1}
+}
+
 @keyframes ljPopIn {
   0%{opacity:0;
   transform:scale(.96) translateY(6px)}to{opacity:1;
@@ -1259,10 +1388,6 @@
   0%{opacity:0;
   transform:translateY(5px)}to{opacity:1;
   transform:translateY(0)};
-}
-
-@keyframes ljFadeIn {
-  0%{opacity:0}to{opacity:1};
 }
 
 @keyframes ljGrow {
@@ -1318,6 +1443,7 @@
   font-variant-numeric:tabular-nums;
   color:var(--lj-text-dim);
   white-space:nowrap;
+  order:1;
 }
 
 .lj-platform-meta {

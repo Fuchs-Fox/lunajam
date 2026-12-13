@@ -35,8 +35,3 @@ export interface RpcStatus {
   transport: string | null
   error?: string
 }
-
-export interface RpcTestOpts {
-  socketCandidates?: string[]
-  wsPorts?: number[]
-}

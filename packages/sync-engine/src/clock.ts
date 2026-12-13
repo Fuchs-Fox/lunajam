@@ -80,12 +80,14 @@ export class ClockSync {
   }
 
   private handleSuspendRecovery(wall: number, mono: number): void {
+    const keep = this.hasEstimate ? this.anchorTheta : this.seedOffset
+    const hadEstimate = this.hasEstimate
     this.anchorWallOffset = wall - mono
     this.samples = []
     this.burstIdx = 0
     this.hasEstimate = false
-    this.hasSeed = false
-    this.seedOffset = 0
+    this.hasSeed = hadEstimate || this.hasSeed
+    this.seedOffset = keep
     this.anchorTheta = 0
     this.anchorT3 = wall
     this.slope = 0
@@ -118,14 +120,6 @@ export class ClockSync {
     this.pendingPings.set(seq, t0)
     this.prunePendingPings(t0)
     return { seq, t0 }
-  }
-
-  registerPing(seq: number, t0 = this.localNow()): void {
-    if (!Number.isInteger(seq) || seq < 0 || !Number.isFinite(t0)) return
-    this.trackingPings = true
-    this.nextSeq = Math.max(this.nextSeq, seq)
-    this.pendingPings.set(seq, t0)
-    this.prunePendingPings(t0)
   }
 
   seedFromWelcome(serverTs: number, localMs = this.localNow()): void {

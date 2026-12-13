@@ -1,7 +1,13 @@
-import type { IncomingMessage } from 'node:http'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import http, { type IncomingMessage } from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import {
+  ROOM_CODE_ALPHABET,
+  ROOM_CODE_LENGTH,
   decodeServerMsg,
   encodeMsg,
   type CanonicalTrackInput,
@@ -9,7 +15,7 @@ import {
   type ServerMsg,
 } from '@everything-jam/protocol'
 import { loadConfig } from '../src/config.js'
-import { extractClientIp, isCloudflareIp, JamHub, normalizeIpKey } from '../src/hub.js'
+import { extractClientIp, isCloudflareIp, JamHub, normalizeIpKey, rebroadcastExtra } from '../src/hub.js'
 import { startRelayServer, type RunningRelay } from '../src/main.js'
 import { TrackResolver } from '../src/resolver.js'
 import { RoomManager } from '../src/rooms.js'
@@ -97,6 +103,7 @@ interface HubInternals {
 
 interface RoomRecordView {
   hostCid: string
+  hostToken: string
   allowGuestControl: boolean
   allowGuestAdd: boolean
   participants: Map<string, unknown>
@@ -105,6 +112,8 @@ interface RoomRecordView {
   currentIndex: number
   anchor: unknown
   bannedIps: Set<string>
+  bannedPeers: Set<string>
+  knownPeers: Set<string>
   graceTimer: ReturnType<typeof setTimeout> | null
 }
 
@@ -118,6 +127,7 @@ function roomSnapshot(hub: JamHub, code: string) {
   if (!room) throw new Error(`Room ${code} does not exist`)
   return structuredClone({
     hostCid: room.hostCid,
+    hostToken: room.hostToken,
     allowGuestControl: room.allowGuestControl,
     allowGuestAdd: room.allowGuestAdd,
     participants: Array.from(room.participants.entries()),
@@ -126,8 +136,14 @@ function roomSnapshot(hub: JamHub, code: string) {
     currentIndex: room.currentIndex,
     anchor: room.anchor,
     bannedIps: Array.from(room.bannedIps),
+    bannedPeers: Array.from(room.bannedPeers),
+    knownPeers: Array.from(room.knownPeers),
     graceArmed: room.graceTimer !== null,
   })
+}
+
+function roomCount(hub: JamHub): number {
+  return (hubInternals(hub).rooms as unknown as { rooms: Map<string, unknown> }).rooms.size
 }
 
 function cidOf(peer: TestPeer): Promise<string> {
@@ -184,8 +200,28 @@ const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 const idleAnchor = () => ({ epochSeq: 1, trackUid: 'u_1', playing: false, anchorPosMs: 0, anchorServerMs: 1 })
 
+const snowie = { cid: '', name: 'Snowie', avatarUrl: null, platform: 'tidal' } as const
+
+function rawGet(port: number, rawPath: string): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    http
+      .get({ host: '127.0.0.1', port, path: rawPath }, (res) => {
+        let body = ''
+        res.on('data', (chunk) => {
+          body += chunk
+        })
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body }))
+      })
+      .on('error', reject)
+  })
+}
+
 describe('@everything-jam/relay integration', () => {
   const cleanups: Array<() => Promise<void>> = []
+
+  beforeEach(() => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
 
   afterEach(async () => {
     while (cleanups.length > 0) {
@@ -278,6 +314,26 @@ describe('@everything-jam/relay integration', () => {
     if (joined.t !== 'room.joined') throw new Error('expected room.joined')
     const cid = joined.state.participants.find((p) => p.name === name)?.cid ?? ''
     return { guest, cid }
+  }
+
+  async function enterAs(
+    srv: RunningRelay,
+    code: string,
+    who: { ip: string; name: string; peerId?: string },
+  ): Promise<TestPeer> {
+    const peer = await connectPeer(srv.port, { 'X-Forwarded-For': who.ip })
+    cleanups.push(() => peer.close())
+    await peer.next((m) => m.t === 'welcome')
+    peer.send({
+      v: 3,
+      t: 'room.join',
+      code,
+      profile: { cid: '', name: who.name, avatarUrl: null, platform: 'web' },
+      syncProfile: 'passive',
+      audioMode: 'speaker',
+      ...(who.peerId ? { peerId: who.peerId } : {}),
+    })
+    return peer
   }
 
   const resolveUrl = (srv: RunningRelay) => `http://127.0.0.1:${srv.port}/api/tracks/resolve`
@@ -472,7 +528,7 @@ describe('@everything-jam/relay integration', () => {
     expect(fetchCalls).toBe(2)
   })
 
-  it('keeps standby unpromoted for preview bots, escapes OG tags, enforces IPv6 /64 bans, and caps httpRate', async () => {
+  it('promotes a standby only when a listener joins, escapes OG tags, enforces IPv6 /64 bans, and caps httpRate', async () => {
     expect(normalizeIpKey('2001:db8:abcd:0001::5')).toBe(normalizeIpKey('2001:db8:abcd:1::9999'))
 
     const srv = await bootRelay({ maxConnsPerIp: 2 })
@@ -503,8 +559,11 @@ describe('@everything-jam/relay integration', () => {
       headers: { 'User-Agent': 'Mozilla/5.0' },
     })
     expect(humanFetch.status).toBe(200)
-    const promoted = await solo.next((m) => m.t === 'standby.promoted')
-    if (promoted.t !== 'standby.promoted') throw new Error('expected standby.promoted')
+    const lookedUp = await fetch(`http://127.0.0.1:${srv.port}/api/rooms/${ready.standbyId}`, {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+    })
+    expect(await lookedUp.json()).toMatchObject({ kind: 'standby', code: ready.code, participantCount: 1 })
+    await expectQuiet(solo)
 
     const badGuest = await connectPeer(srv.port, {
       'X-Forwarded-For': '2001:db8:1111:2222::1',
@@ -515,11 +574,14 @@ describe('@everything-jam/relay integration', () => {
     badGuest.send({
       v: 3,
       t: 'room.join',
-      code: promoted.state.code,
+      code: ready.code,
       profile: { cid: '', name: 'Bad', avatarUrl: null, platform: 'web' },
       syncProfile: 'passive',
       audioMode: 'speaker',
     })
+    const promoted = await solo.next((m) => m.t === 'standby.promoted')
+    if (promoted.t !== 'standby.promoted') throw new Error('expected standby.promoted')
+    expect(promoted.state.code).toBe(ready.code)
     const gJoined = await badGuest.next((m) => m.t === 'room.joined')
     if (gJoined.t !== 'room.joined') throw new Error('expected room.joined')
     const badCid = gJoined.state.participants.find((p) => p.name === 'Bad')!.cid
@@ -917,14 +979,18 @@ describe('@everything-jam/relay integration', () => {
 
   it('adds origins from JAM_ALLOWED_ORIGINS and can disable the check with *', async () => {
     const previous = process.env.JAM_ALLOWED_ORIGINS
+    const previousUrl = process.env.JAM_PUBLIC_URL
     try {
       process.env.JAM_ALLOWED_ORIGINS = ' https://Studio.Example.com/ , other.example'
-      expect(loadConfig().allowedOrigins).toEqual(new Set(['https://studio.example.com', 'other.example']))
+      expect(loadConfig().allowedOrigins).toEqual(new Set(['https://studio.example.com', 'https://other.example']))
+      process.env.JAM_PUBLIC_URL = 'jam.example.com/'
+      expect(loadConfig().publicUrl).toBe('https://jam.example.com')
 
       const srv = await bootRelay()
       const extra = await connectPeer(srv.port, { Origin: 'https://studio.example.com' })
       cleanups.push(() => extra.close())
       await cidOf(extra)
+      expect(srv.hub.isAllowedOrigin('https://other.example')).toBe(true)
       expect(srv.hub.isAllowedOrigin('https://tidal.com')).toBe(true)
       await expect(connectPeer(srv.port, { Origin: 'https://evil.example' })).rejects.toThrow('403')
 
@@ -937,6 +1003,8 @@ describe('@everything-jam/relay integration', () => {
     } finally {
       if (previous === undefined) delete process.env.JAM_ALLOWED_ORIGINS
       else process.env.JAM_ALLOWED_ORIGINS = previous
+      if (previousUrl === undefined) delete process.env.JAM_PUBLIC_URL
+      else process.env.JAM_PUBLIC_URL = previousUrl
     }
   })
 
@@ -1056,6 +1124,10 @@ describe('@everything-jam/relay integration', () => {
     expect(hostEnriched.track.ids.spotify).toBe('sp_new')
     await settle(host, guest)
 
+    guest.send({ v: 3, t: 'track.enrich', patch: { uid: 'u_1', isrc: 'USRC17607839', ids: { spotify: 'sp_new' } } })
+    host.send({ v: 3, t: 'track.enrich', patch: { uid: 'u_1', mediaOffsetMs: 700 } })
+    await expectQuiet(host, guest)
+
     host.send({ v: 3, t: 'room.memberPermission', targetCid: cid, canAddTracks: false })
     await guest.next(
       (m) => m.t === 'room.state' && m.state.participants.find((p) => p.cid === cid)?.canAddTracks === false,
@@ -1090,6 +1162,306 @@ describe('@everything-jam/relay integration', () => {
     expect(await guest.next((m) => m.t === 'error')).toMatchObject({ code: 'forbidden' })
     await expectQuiet(host)
     expect(roomSnapshot(srv.hub, code)).toEqual(locked)
+  })
+
+  it('drops the sync readings of a listener who switches to speaker mode', async () => {
+    const srv = await bootRelay()
+    const { host, code } = await openRoom(srv)
+    const { guest, cid } = await joinAsGuest(srv, code, 'Mia')
+    await settle(host, guest)
+    const readings = (who: string) =>
+      roomSnapshot(srv.hub, code).participants
+        .find(([id]) => id === who)?.[1]
+        .telemetry
+
+    guest.send({ v: 3, t: 'room.mode', audioMode: 'synced', syncProfile: 'passive' })
+    await host.next(
+      (m) => m.t === 'room.state' && m.state.participants.find((p) => p.cid === cid)?.audioMode === 'synced',
+    )
+    guest.send({
+      v: 3,
+      t: 'peer.telemetry',
+      telemetry: { driftMs: 12, rttMs: 40, skewPpm: 0, outputLatencyMs: 0, buffering: false, adIsolated: false, updatedAtMs: Date.now() },
+    })
+    await host.next((m) => m.t === 'peer.telemetry.broadcast' && m.cid === cid)
+    expect(readings(cid)).toMatchObject({ driftMs: 12, rttMs: 40 })
+
+    guest.send({ v: 3, t: 'room.mode', audioMode: 'speaker' })
+    const speaker = await host.next(
+      (m) => m.t === 'room.state' && m.state.participants.find((p) => p.cid === cid)?.audioMode === 'speaker',
+    )
+    if (speaker.t !== 'room.state') throw new Error('expected room.state')
+    expect(speaker.state.participants.find((p) => p.cid === cid)?.telemetry).toBeUndefined()
+    expect(readings(cid)).toBeUndefined()
+  })
+
+  it('answers an oversized HTTP body with 400 instead of dropping the connection', async () => {
+    const srv = await bootRelay({}, apiMock(() => undefined).fetchFn)
+    const res = await postResolve(srv, 'x'.repeat(9_000))
+    expect(res.status).toBe(400)
+    expect(await res.json()).toEqual({ error: 'invalid_query' })
+    expect((await postResolve(srv, 'Daft Punk')).status).toBe(404)
+  })
+
+  it('refuses a new room instead of handing out a code that is already taken', async () => {
+    const srv = await bootRelay()
+    const first = await openRoom(srv)
+    const taken = Buffer.from([...first.code].map((ch) => ROOM_CODE_ALPHABET.indexOf(ch)))
+    const real = crypto.randomBytes.bind(crypto)
+    const unlucky = vi
+      .spyOn(crypto, 'randomBytes')
+      .mockImplementation(((size: number) =>
+        size === ROOM_CODE_LENGTH ? Buffer.from(taken) : real(size)) as typeof crypto.randomBytes)
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const second = await connectPeer(srv.port)
+      cleanups.push(() => second.close())
+      await second.next((m) => m.t === 'welcome')
+      second.send({
+        v: 3,
+        t: 'room.create',
+        profile: { cid: '', name: 'Rae', avatarUrl: null, platform: 'web' },
+        syncProfile: 'passive',
+        allowGuestControl: false,
+        allowGuestAdd: true,
+        queue: [track],
+        currentIndex: 0,
+        anchor: idleAnchor(),
+      })
+
+      expect(await second.next((m) => m.t === 'error')).toMatchObject({ code: 'internal_error' })
+      expect(errors).toHaveBeenCalledWith(
+        'Unhandled error while handling relay message',
+        expect.objectContaining({ message: 'No free room code found' }),
+      )
+      expect(hubInternals(srv.hub).rooms.rooms.size).toBe(1)
+      expect(roomSnapshot(srv.hub, first.code).hostCid).toBe(first.hostCid)
+    } finally {
+      unlucky.mockRestore()
+      errors.mockRestore()
+    }
+  })
+
+  it('takes a returning host out of the room it was listening in', async () => {
+    const srv = await bootRelay()
+    const other = await openRoom(srv)
+    const mine = await openRoom(srv)
+    const { guest } = await joinAsGuest(srv, mine.code, 'Mia')
+    const cids = (code: string) => roomSnapshot(srv.hub, code).participants.map(([cid]) => cid)
+    const me = { cid: '', name: 'Snowie', avatarUrl: null, platform: 'tidal' }
+
+    mine.host.send({ v: 3, t: 'room.leave' })
+    await guest.next((m) => m.t === 'room.state' && m.state.participants.length === 1)
+    mine.host.send({
+      v: 3,
+      t: 'room.join',
+      code: other.code,
+      profile: me,
+      syncProfile: 'passive',
+      audioMode: 'speaker',
+    })
+    const listening = await mine.host.next((m) => m.t === 'room.joined')
+    if (listening.t !== 'room.joined') throw new Error('expected room.joined')
+    expect(listening.role).toBe('guest')
+    expect(cids(other.code)).toEqual(expect.arrayContaining([other.hostCid, mine.hostCid]))
+
+    mine.host.send({
+      v: 3,
+      t: 'room.join',
+      code: mine.code,
+      profile: me,
+      syncProfile: 'pi-rate',
+      audioMode: 'synced',
+    })
+    const back = await mine.host.next((m) => m.t === 'room.joined')
+    if (back.t !== 'room.joined') throw new Error('expected room.joined')
+    expect(back.role).toBe('host')
+    expect(cids(mine.code)).toEqual(expect.arrayContaining([mine.hostCid]))
+    expect(cids(other.code)).not.toContain(mine.hostCid)
+    expect(
+      (await other.host.next((m) => m.t === 'room.state' && !m.state.participants.some((p) => p.cid === mine.hostCid)))
+        .t,
+    ).toBe('room.state')
+  })
+
+  it('bans the removed device without locking other devices on the same network address', async () => {
+    const srv = await bootRelay()
+    const { host, code } = await openRoom(srv)
+    const home = '203.0.113.7'
+    const cidNamed = (name: string) =>
+      roomSnapshot(srv.hub, code).participants.find(([, p]) => (p as { name: string }).name === name)![0]
+    const refusal = (peer: TestPeer) => peer.next((m) => m.t === 'error')
+
+    const troll = await enterAs(srv, code, { ip: home, name: 'Troll', peerId: 'peer_troll_0001' })
+    const roommate = await enterAs(srv, code, { ip: home, name: 'Roomie', peerId: 'peer_roomie_01' })
+    expect((await troll.next((m) => m.t === 'room.joined')).t).toBe('room.joined')
+    expect((await roommate.next((m) => m.t === 'room.joined')).t).toBe('room.joined')
+    host.send({ v: 3, t: 'room.kick', targetCid: cidNamed('Troll') })
+    expect(await troll.next((m) => m.t === 'room.ended')).toMatchObject({ reason: 'banned' })
+    expect(roomSnapshot(srv.hub, code).bannedPeers).toEqual(['peer_troll_0001'])
+
+    const sameDevice = await enterAs(srv, code, { ip: '198.51.100.9', name: 'Troll', peerId: 'peer_troll_0001' })
+    expect(await refusal(sameDevice)).toMatchObject({ code: 'room_banned' })
+    const wipedDevice = await enterAs(srv, code, { ip: home, name: 'Troll', peerId: 'peer_troll_0002' })
+    expect(await refusal(wipedDevice)).toMatchObject({
+      code: 'room_banned',
+      message: 'This network address was removed from this session',
+    })
+    const oldClient = await enterAs(srv, code, { ip: home, name: 'Troll' })
+    expect(await refusal(oldClient)).toMatchObject({ code: 'room_banned' })
+
+    await roommate.close()
+    const back = await enterAs(srv, code, { ip: home, name: 'Roomie', peerId: 'peer_roomie_01' })
+    const rejoined = await back.next((m) => m.t === 'room.joined')
+    expect(rejoined.t).toBe('room.joined')
+    expect((rejoined.t === 'room.joined' && rejoined.state.participants) || []).toContainEqual(
+      expect.objectContaining({ name: 'Roomie' }),
+    )
+  })
+
+  it('brings rooms back after a restart with their queue, bans and host token', async () => {
+    const dbPath = path.join(os.tmpdir(), `lj-rooms-${process.pid}-${Date.now()}.sqlite`)
+    const wipe = () => {
+      fs.rmSync(dbPath, { force: true })
+      fs.rmSync(`${dbPath}-wal`, { force: true })
+      fs.rmSync(`${dbPath}-shm`, { force: true })
+    }
+    const me = { cid: '', name: 'Snowie', avatarUrl: null, platform: 'tidal' }
+    try {
+      wipe()
+      const first = await bootRelay({ dbPath, hostGraceMs: 4000 })
+      cleanups.pop()
+      const { host, code, hostToken } = await openRoom(first)
+      const mia = await enterAs(first, code, { ip: '198.51.100.20', name: 'Mia', peerId: 'peer_mia_000001' })
+      const bad = await enterAs(first, code, { ip: '198.51.100.21', name: 'Bad', peerId: 'peer_bad_000001' })
+      expect((await mia.next((m) => m.t === 'room.joined')).t).toBe('room.joined')
+      const badJoined = await bad.next((m) => m.t === 'room.joined')
+      const badCid = badJoined.t === 'room.joined' ? badJoined.state.participants.find((p) => p.name === 'Bad')!.cid : ''
+      host.send({ v: 3, t: 'queue.add', insert: 'last', tracks: [{ ...track, uid: 'u_2', title: 'Second' }] })
+      await mia.next((m) => m.t === 'queue.patch')
+      host.send({ v: 3, t: 'queue.select', index: 1 })
+      await mia.next((m) => m.t === 'queue.patch' && m.op.kind === 'select')
+      host.send({ v: 3, t: 'room.permissions', allowGuestAdd: false })
+      await mia.next((m) => m.t === 'room.state' && m.state.allowGuestAdd === false)
+      host.send({
+        v: 3,
+        t: 'anchor.update',
+        anchor: { epochSeq: 3, trackUid: 'u_2', playing: true, anchorPosMs: 4242, anchorServerMs: Date.now() },
+      })
+      await mia.next((m) => m.t === 'anchor.broadcast')
+      host.send({ v: 3, t: 'room.kick', targetCid: badCid })
+      expect(await bad.next((m) => m.t === 'room.ended')).toMatchObject({ reason: 'banned' })
+      await first.close()
+
+      const second = await bootRelay({ dbPath, hostGraceMs: 4000 })
+      const before = roomSnapshot(second.hub, code)
+      expect(before.participants).toHaveLength(0)
+      expect(before.graceArmed).toBe(true)
+      expect(before.queue.map((t) => (t as { uid: string }).uid)).toEqual(['u_1', 'u_2'])
+      expect(before.currentIndex).toBe(1)
+      expect(before.allowGuestAdd).toBe(false)
+      expect(before.anchor).toMatchObject({ epochSeq: 3, trackUid: 'u_2', anchorPosMs: 4242, playing: true })
+      expect(before.bannedIps).toEqual(['198.51.100.21'])
+      expect(before.bannedPeers).toEqual(['peer_bad_000001'])
+      expect(before.knownPeers).toEqual(['peer_mia_000001', 'peer_bad_000001'])
+
+      const host2 = await connectPeer(second.port)
+      cleanups.push(() => host2.close())
+      await host2.next((m) => m.t === 'welcome')
+      host2.send({
+        v: 3,
+        t: 'room.create',
+        profile: me,
+        syncProfile: 'pi-rate',
+        allowGuestControl: false,
+        queue: [],
+        currentIndex: -1,
+        anchor: idleAnchor(),
+        code,
+        hostToken,
+      })
+      const reattached = await host2.next((m) => m.t === 'room.joined')
+      if (reattached.t !== 'room.joined') throw new Error('expected room.joined')
+      expect(reattached.role).toBe('host')
+      expect(reattached.hostToken).toBe(hostToken)
+      expect(reattached.state.queue.map((t) => t.uid)).toEqual(['u_1', 'u_2'])
+      expect(reattached.state.currentIndex).toBe(1)
+      expect(reattached.state.allowGuestAdd).toBe(false)
+      expect(roomSnapshot(second.hub, code).graceArmed).toBe(false)
+
+      const mia2 = await enterAs(second, code, { ip: '198.51.100.20', name: 'Mia', peerId: 'peer_mia_000001' })
+      const miaBack = await mia2.next((m) => m.t === 'room.joined')
+      expect(miaBack.t === 'room.joined' && miaBack.state.queue.map((t) => t.uid)).toEqual(['u_1', 'u_2'])
+      const bad2 = await enterAs(second, code, { ip: '203.0.113.5', name: 'Bad', peerId: 'peer_bad_000001' })
+      expect(await bad2.next((m) => m.t === 'error')).toMatchObject({ code: 'room_banned' })
+      const newcomer = await enterAs(second, code, { ip: '198.51.100.21', name: 'New', peerId: 'peer_new_0000001' })
+      expect(await newcomer.next((m) => m.t === 'error')).toMatchObject({
+        code: 'room_banned',
+        message: 'This network address was removed from this session',
+      })
+
+      host2.send({ v: 3, t: 'room.end' })
+      await mia2.next((m) => m.t === 'room.ended')
+      await second.close()
+      cleanups.pop()
+
+      const third = await bootRelay({ dbPath, hostGraceMs: 4000 })
+      expect(roomCount(third.hub)).toBe(0)
+      const again = await connectPeer(third.port)
+      cleanups.push(() => again.close())
+      await again.next((m) => m.t === 'welcome')
+      again.send({
+        v: 3,
+        t: 'room.create',
+        profile: me,
+        syncProfile: 'pi-rate',
+        allowGuestControl: false,
+        queue: [track],
+        currentIndex: 0,
+        anchor: idleAnchor(),
+        code,
+        hostToken,
+      })
+      const anew = await again.next((m) => m.t === 'room.joined')
+      if (anew.t !== 'room.joined') throw new Error('expected room.joined')
+      expect(anew.state.code).toBe(code)
+      expect(anew.state.queue).toHaveLength(1)
+    } finally {
+      wipe()
+    }
+  })
+
+  it('drops a restored room whose host does not return, and rows it cannot read', async () => {
+    const dbPath = path.join(os.tmpdir(), `lj-rooms-${process.pid}-${Date.now()}-grace.sqlite`)
+    const wipe = () => {
+      fs.rmSync(dbPath, { force: true })
+      fs.rmSync(`${dbPath}-wal`, { force: true })
+      fs.rmSync(`${dbPath}-shm`, { force: true })
+    }
+    try {
+      wipe()
+      const first = await bootRelay({ dbPath, hostGraceMs: 150 })
+      cleanups.pop()
+      await openRoom(first)
+      await first.close()
+
+      const second = await bootRelay({ dbPath, hostGraceMs: 150 })
+      expect(roomCount(second.hub)).toBe(1)
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      expect(roomCount(second.hub)).toBe(0)
+      expect(second.store.loadRooms()).toEqual([])
+
+      second.store.saveRoom('BROKEN1', '{not json')
+      second.store.saveRoom('BROKEN2', JSON.stringify({ state: { code: 'BROKEN2' }, hostToken: 'short' }))
+      await second.close()
+      cleanups.pop()
+
+      const third = await bootRelay({ dbPath, hostGraceMs: 150 })
+      expect(roomCount(third.hub)).toBe(0)
+      expect(third.store.loadRooms()).toEqual([])
+    } finally {
+      wipe()
+    }
   })
 
   it('keeps the room alive when the host re-joins its own room on the same connection', async () => {
@@ -1440,5 +1812,288 @@ describe('@everything-jam/relay integration', () => {
     })
     const patch = await returning.next((m) => m.t === 'queue.patch')
     expect(patch.t === 'queue.patch' && patch.op.kind).toBe('add')
+  })
+
+  it('charges the message budget by payload size and by room-state fan-out', async () => {
+    expect(rebroadcastExtra('room.join', 120)).toBe(24)
+    expect(rebroadcastExtra('room.mode', 120)).toBe(24)
+    expect(rebroadcastExtra('profile.update', 120)).toBe(24)
+    expect(rebroadcastExtra('anchor.update', 120)).toBe(0)
+    expect(rebroadcastExtra('queue.replace', 120)).toBe(0)
+    expect(rebroadcastExtra(undefined, 120)).toBe(0)
+
+    const srv = await bootRelay({ rateLimitPerSec: 6 })
+    const bulky = await connectPeer(srv.port)
+    const small = await connectPeer(srv.port)
+    cleanups.push(() => bulky.close(), () => small.close())
+    await cidOf(bulky)
+    await cidOf(small)
+    const ping = (peer: TestPeer, seq: number) => peer.send({ v: 3, t: 'clock.ping', seq, t0: 0 })
+
+    bulky.ws.send('x'.repeat(2 * 8192))
+    for (let i = 0; i < 3; i++) {
+      ping(bulky, 900_000 + i)
+      expect((await bulky.next((m) => m.t === 'clock.pong')).t).toBe('clock.pong')
+    }
+    ping(bulky, 900_003)
+    expect(await bulky.next((m) => m.t === 'error')).toMatchObject({ code: 'rate_limited' })
+
+    for (let i = 0; i < 6; i++) {
+      ping(small, 910_000 + i)
+      expect((await small.next((m) => m.t === 'clock.pong')).t).toBe('clock.pong')
+    }
+    ping(small, 910_006)
+    expect(await small.next((m) => m.t === 'error')).toMatchObject({ code: 'rate_limited' })
+
+    const { host, code } = await openRoom(srv)
+    const { guest } = await joinAsGuest(srv, code, 'Mia')
+    await settle(host, guest)
+
+    guest.send({ v: 3, t: 'room.mode', audioMode: 'synced', syncProfile: 'passive' })
+    await host.next((m) => m.t === 'room.state')
+    ping(guest, 920_001)
+    expect(await guest.next((m) => m.t === 'error')).toMatchObject({ code: 'rate_limited' })
+
+    ping(host, 930_001)
+    expect((await host.next((m) => m.t === 'clock.pong')).t).toBe('clock.pong')
+  })
+
+  it('removes a connection from the room it came from when it becomes a host elsewhere', async () => {
+    const srv = await bootRelay()
+    const first = await openRoom(srv)
+    const mia = await joinAsGuest(srv, first.code, 'Mia')
+    const zoe = await joinAsGuest(srv, first.code, 'Zoe')
+    const second = await openRoom(srv)
+    await settle(first.host, mia.guest, zoe.guest, second.host)
+
+    mia.guest.send({
+      v: 3,
+      t: 'room.create',
+      profile: { cid: '', name: 'Mia', avatarUrl: null, platform: 'web' },
+      syncProfile: 'passive',
+      allowGuestControl: false,
+      queue: [],
+      currentIndex: -1,
+      anchor: idleAnchor(),
+      code: second.code,
+      hostToken: second.hostToken,
+    })
+    const taken = await mia.guest.next((m) => m.t === 'room.joined')
+    if (taken.t !== 'room.joined') throw new Error('expected room.joined')
+    expect(taken.role).toBe('host')
+    expect(taken.state.code).toBe(second.code)
+    expect(
+      (await first.host.next((m) => m.t === 'room.state' && m.state.participants.length === 2)).t,
+    ).toBe('room.state')
+    expect(roomSnapshot(srv.hub, first.code).participants).toHaveLength(2)
+
+    const rejoin = (code: string) =>
+      first.host.send({
+        v: 3,
+        t: 'room.join',
+        code,
+        profile: snowie,
+        syncProfile: 'pi-rate',
+        audioMode: 'synced',
+      })
+    rejoin(second.code)
+    expect((await first.host.next((m) => m.t === 'room.joined')).role).toBe('guest')
+    expect(
+      (await mia.guest.next((m) => m.t === 'room.state' && m.state.participants.length === 2)).t,
+    ).toBe('room.state')
+
+    rejoin(first.code)
+    const back = await first.host.next((m) => m.t === 'room.joined')
+    if (back.t !== 'room.joined') throw new Error('expected room.joined')
+    expect(back.role).toBe('host')
+    expect(
+      (await mia.guest.next((m) => m.t === 'room.state' && m.state.participants.length === 1)).t,
+    ).toBe('room.state')
+    expect(roomSnapshot(srv.hub, second.code).participants).toHaveLength(1)
+    expect(roomSnapshot(srv.hub, first.code).participants).toHaveLength(2)
+    expect(roomSnapshot(srv.hub, first.code).graceArmed).toBe(false)
+  })
+
+  it('gives a host who was alone the same room code back when the token is right', async () => {
+    const srv = await bootRelay()
+    const { host, code, hostToken } = await openRoom(srv)
+    const createWith = (hostToken: string): ClientMsg => ({
+      v: 3,
+      t: 'room.create',
+      profile: snowie,
+      syncProfile: 'pi-rate',
+      allowGuestControl: false,
+      queue: [track],
+      currentIndex: 0,
+      anchor: idleAnchor(),
+      code,
+      hostToken,
+    })
+
+    await host.close()
+    await pause(50)
+    expect(hubInternals(srv.hub).rooms.roomCount()).toBe(0)
+
+    const stranger = await connectPeer(srv.port)
+    cleanups.push(() => stranger.close())
+    await cidOf(stranger)
+    stranger.send(createWith('made-up-token'))
+    const elsewhere = await stranger.next((m) => m.t === 'room.joined')
+    if (elsewhere.t !== 'room.joined') throw new Error('expected room.joined')
+    expect(elsewhere.state.code).not.toBe(code)
+
+    const returning = await connectPeer(srv.port)
+    cleanups.push(() => returning.close())
+    await cidOf(returning)
+    returning.send(createWith(hostToken ?? ''))
+    const back = await returning.next((m) => m.t === 'room.joined')
+    if (back.t !== 'room.joined') throw new Error('expected room.joined')
+    expect(back.state.code).toBe(code)
+    expect(back.hostToken).toBe(hostToken)
+
+    const guest = await joinAsGuest(srv, code, 'Mia')
+    expect(guest.cid).not.toBe('')
+  })
+
+  it('keeps who added each track when the host replaces the queue', async () => {
+    const srv = await bootRelay()
+    const { host, code, hostCid } = await openRoom(srv)
+    const { guest, cid } = await joinAsGuest(srv, code, 'Mia')
+    const driftline = { uid: 'u_2', title: 'Driftline', artist: 'Monochrome', durationMs: 1000, ids: {} }
+    guest.send({ v: 3, t: 'queue.add', insert: 'last', tracks: [driftline] })
+    await host.next((m) => m.t === 'queue.patch')
+    host.send({ v: 3, t: 'profile.update', profileUrl: 'https://tidal.com/@snowie' })
+    await guest.next(
+      (m) => m.t === 'room.state' && m.state.participants.some((p) => p.profileUrl === 'https://tidal.com/@snowie'),
+    )
+    await settle(host, guest)
+
+    host.send({ v: 3, t: 'queue.replace', queue: [track, driftline], currentIndex: 0 })
+    const patch = await guest.next((m) => m.t === 'queue.patch')
+    if (patch.t !== 'queue.patch' || patch.op.kind !== 'replace') throw new Error('expected replace')
+
+    expect(patch.op.queue.map((t) => [t.uid, t.addedBy.cid, t.addedBy.profileUrl])).toEqual([
+      ['u_1', hostCid, 'https://tidal.com/@snowie'],
+      ['u_2', cid, undefined],
+    ])
+  })
+
+  it('keeps the current index right through every remove and move', () => {
+    const sent: ServerMsg[] = []
+    const store = new TrackStore(':memory:')
+    const manager = new RoomManager(
+      { ...loadConfig(), port: 0, host: '127.0.0.1', dbPath: ':memory:', webDistDir: undefined },
+      store,
+      {
+        send: (_cid, msg) => sent.push(msg),
+        broadcast: (_cids, msg) => sent.push(msg),
+        peerIp: () => undefined,
+        isConnected: () => true,
+      },
+    )
+    const openWith = (queue: CanonicalTrackInput[]) =>
+      manager.handleMessage('c_host', {
+        v: 3,
+        t: 'room.create',
+        profile: snowie,
+        syncProfile: 'pi-rate',
+        allowGuestControl: false,
+        queue,
+        currentIndex: Math.min(1, queue.length - 1),
+        anchor: idleAnchor(),
+      })
+    const currentIndexAfter = (queue: CanonicalTrackInput[], op: ClientMsg): number | undefined => {
+      openWith(queue)
+      sent.length = 0
+      manager.handleMessage('c_host', op)
+      const patch = sent[0]
+      return patch?.t === 'queue.patch' ? patch.op.currentIndex : undefined
+    }
+    const four = ['a', 'b', 'c', 'd'].map((uid) => ({ ...track, uid }))
+    const remove = (uid: string): ClientMsg => ({ v: 3, t: 'queue.remove', uid })
+    const move = (fromIndex: number, toIndex: number): ClientMsg => ({ v: 3, t: 'queue.move', fromIndex, toIndex })
+
+    expect(['a', 'b', 'c', 'd'].map((uid) => currentIndexAfter(four, remove(uid)))).toEqual([0, 1, 1, 1])
+    expect(currentIndexAfter(four.slice(0, 1), remove('a'))).toBe(-1)
+    expect(
+      [
+        [0, 2],
+        [3, 0],
+        [1, 3],
+        [3, 2],
+        [0, 1],
+        [2, 3],
+        [2, 0],
+      ].map(([from, to]) => currentIndexAfter(four, move(from!, to!))),
+    ).toEqual([0, 2, 3, 1, 0, 1, 2])
+    store.close()
+  })
+
+  it('ends the room for the guests when the host does not return before the grace window closes', async () => {
+    const srv = await bootRelay({ hostGraceMs: 150 })
+    const { host, code } = await openRoom(srv)
+    const { guest } = await joinAsGuest(srv, code, 'Mia')
+    await settle(host, guest)
+
+    await host.close()
+    expect(
+      (await guest.next((m) => m.t === 'room.state' && m.state.participants.length === 1)).t,
+    ).toBe('room.state')
+    expect(roomSnapshot(srv.hub, code).graceArmed).toBe(true)
+    expect(await guest.next((m) => m.t === 'room.ended')).toEqual({ v: 3, t: 'room.ended', reason: 'host_left' })
+    expect(hubInternals(srv.hub).rooms.roomCount()).toBe(0)
+  })
+
+  it('removes every guest when the host bans all', async () => {
+    const srv = await bootRelay()
+    const { host, code } = await openRoom(srv)
+    const mia = await joinAsGuest(srv, code, 'Mia')
+    const zoe = await joinAsGuest(srv, code, 'Zoe')
+    await settle(host, mia.guest, zoe.guest)
+
+    host.send({ v: 3, t: 'room.kickAll' })
+    expect(await mia.guest.next((m) => m.t === 'room.ended')).toEqual({ v: 3, t: 'room.ended', reason: 'kicked_all' })
+    expect(await zoe.guest.next((m) => m.t === 'room.ended')).toEqual({ v: 3, t: 'room.ended', reason: 'kicked_all' })
+    expect(
+      (await host.next((m) => m.t === 'room.state' && m.state.participants.length === 1)).t,
+    ).toBe('room.state')
+    expect(hubInternals(srv.hub).rooms.hasSession(mia.cid)).toBe(false)
+    expect(hubInternals(srv.hub).rooms.hasSession(zoe.cid)).toBe(false)
+  })
+
+  it('serves the web client from webDistDir and keeps paths outside it unreadable', async () => {
+    const webDistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ej-web-'))
+    cleanups.push(async () => fs.rmSync(webDistDir, { recursive: true, force: true }))
+    fs.mkdirSync(path.join(webDistDir, 'assets'))
+    fs.writeFileSync(path.join(webDistDir, 'index.html'), '<html><body>LunaJam web client</body></html>')
+    fs.writeFileSync(path.join(webDistDir, 'assets', 'app.js'), 'console.log(1)')
+    const srv = await bootRelay({ webDistDir })
+    const base = `http://127.0.0.1:${srv.port}`
+
+    const index = await fetch(base)
+    expect(index.status).toBe(200)
+    expect(index.headers.get('content-security-policy')).toContain("frame-ancestors 'none'")
+    expect(await index.text()).toContain('LunaJam web client')
+
+    const asset = await fetch(`${base}/assets/app.js`)
+    expect(asset.headers.get('content-type')).toBe('application/javascript; charset=utf-8')
+    expect(asset.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
+
+    expect(await (await fetch(`${base}/join/K7M4P9Q2`)).text()).toContain('LunaJam web client')
+    expect((await rawGet(srv.port, '/missing.js')).status).toBe(404)
+    expect((await rawGet(srv.port, '/%2e%2e%2fpackage.json')).status).toBe(404)
+  })
+
+  it('never lets a room hold more listeners than the clients can decode', () => {
+    const previous = process.env.JAM_MAX_PARTICIPANTS
+    try {
+      process.env.JAM_MAX_PARTICIPANTS = '70'
+      expect(loadConfig().maxParticipants).toBe(64)
+      process.env.JAM_MAX_PARTICIPANTS = '12'
+      expect(loadConfig().maxParticipants).toBe(12)
+    } finally {
+      if (previous === undefined) delete process.env.JAM_MAX_PARTICIPANTS
+      else process.env.JAM_MAX_PARTICIPANTS = previous
+    }
   })
 })

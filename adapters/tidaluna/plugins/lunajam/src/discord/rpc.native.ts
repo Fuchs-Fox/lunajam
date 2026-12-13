@@ -4,7 +4,7 @@ import * as http from 'node:http'
 import * as net from 'node:net'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import type { RpcStatus, RpcTestOpts, WireActivity } from './types'
+import type { RpcStatus, WireActivity } from './types'
 
 const OP_HANDSHAKE = 0
 const OP_FRAME = 1
@@ -501,7 +501,7 @@ function connectWsPort(port: number, clientId: string): Promise<RpcConnection> {
   })
 }
 
-async function openConnection(clientId: string, opts?: RpcTestOpts): Promise<RpcConnection | null> {
+async function openConnection(clientId: string): Promise<RpcConnection | null> {
   if (!CLIENT_ID_RE.test(clientId)) return null
   if (activeConn && activeConn.isOpen() && activeConn.clientId === clientId) {
     return activeConn
@@ -518,7 +518,7 @@ async function openConnection(clientId: string, opts?: RpcTestOpts): Promise<Rpc
   connectClientId = clientId
   lastConnectError = ''
   connectPromise = (async () => {
-    const sockets = opts?.socketCandidates ?? candidateSockets()
+    const sockets = candidateSockets()
     for (const sockPath of sockets) {
       if (process.platform !== 'win32' && (!existsSync(sockPath) || !isSafeUnixSocket(sockPath))) continue
       try {
@@ -531,9 +531,9 @@ async function openConnection(clientId: string, opts?: RpcTestOpts): Promise<Rpc
       }
     }
 
-    const ports = opts?.wsPorts ?? [6463, 6464, 6465, 6466, 6467, 6468, 6469, 6470, 6471, 6472]
+    const ports = [6463, 6464, 6465, 6466, 6467, 6468, 6469, 6470, 6471, 6472]
     for (const port of ports) {
-      if (!opts?.wsPorts && (wsCrashCooldown.get(port) ?? 0) > Date.now()) continue
+      if ((wsCrashCooldown.get(port) ?? 0) > Date.now()) continue
       try {
         const conn = await connectWsPort(port, clientId)
         activeConn = conn
@@ -552,12 +552,8 @@ async function openConnection(clientId: string, opts?: RpcTestOpts): Promise<Rpc
   return connectPromise
 }
 
-export async function rpcSetActivity(
-  clientId: string,
-  activity: WireActivity | null,
-  opts?: RpcTestOpts,
-): Promise<RpcStatus> {
-  const conn = await openConnection(clientId, opts)
+export async function rpcSetActivity(clientId: string, activity: WireActivity | null): Promise<RpcStatus> {
+  const conn = await openConnection(clientId)
   if (!conn) {
     return lastConnectError ? { connected: false, transport: null, error: lastConnectError } : { connected: false, transport: null }
   }

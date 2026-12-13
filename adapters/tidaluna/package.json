@@ -16,8 +16,7 @@
     "lunajam.mjs"
   ],
   "scripts": {
-    "build": "tsx ./build.ts",
-    "dev": "node ./devserve.mjs"
+    "build": "tsx ./build.ts"
   },
   "dependencies": {
     "@everything-jam/protocol": "*",

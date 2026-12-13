@@ -42,11 +42,13 @@ const ParticipantMenuView: FC<{
 
   const subtitle = !participant
     ? 'Left Jam'
-    : participant.role === 'host'
-      ? `Host · ${platformLabel(participant.platform)}`
-      : participant.canAddTracks
-        ? `Guest · ${platformLabel(participant.platform)}`
-        : `Guest · ${platformLabel(participant.platform)} · Add off`
+    : [
+        participant.role === 'host' ? 'Host' : 'Guest',
+        platformLabel(participant.platform),
+        participant.role !== 'host' && !participant.canAddTracks ? 'Add off' : null,
+      ]
+        .filter(Boolean)
+        .join(' · ')
 
   return (
     <div
@@ -152,9 +154,9 @@ class ParticipantMenuController {
       document.body.appendChild(this.layer)
       this.root = createRoot(this.layer)
       document.addEventListener('mousedown', this.onDocDown, true)
-      document.addEventListener('keydown', this.onKeyDown, true)
       document.addEventListener('scroll', this.onDocScroll, true)
       window.addEventListener('resize', this.positionLayer)
+      window.addEventListener('keydown', this.onKeyDown, true)
     }
 
     this.openState = true
@@ -182,11 +184,11 @@ class ParticipantMenuController {
     this.unsubSession = null
     if (typeof document !== 'undefined') {
       document.removeEventListener('mousedown', this.onDocDown, true)
-      document.removeEventListener('keydown', this.onKeyDown, true)
       document.removeEventListener('scroll', this.onDocScroll, true)
     }
     if (typeof window !== 'undefined') {
       window.removeEventListener('resize', this.positionLayer)
+      window.removeEventListener('keydown', this.onKeyDown, true)
     }
     this.root?.unmount()
     this.root = null
@@ -254,7 +256,9 @@ class ParticipantMenuController {
   }
 
   private onKeyDown = (ev: KeyboardEvent): void => {
-    if (ev.key === 'Escape') this.close()
+    if (ev.key !== 'Escape') return
+    ev.stopPropagation()
+    this.close()
   }
 }
 

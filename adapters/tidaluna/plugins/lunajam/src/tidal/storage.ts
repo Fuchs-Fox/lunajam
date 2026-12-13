@@ -1,5 +1,5 @@
 import { ReactiveStore } from '@luna/core'
-import { LEGACY_LUNAJAM_URL } from '@everything-jam/protocol'
+import { LEGACY_LUNAJAM_URL, cleanPeerId } from '@everything-jam/protocol'
 import { clampManualTrimMs } from '@everything-jam/sync-engine'
 import {
   defaultSettings,
@@ -10,7 +10,6 @@ import {
   type LunaJamSettings,
 } from '../session/settings'
 
-const PEER_RE = /^[A-Za-z0-9_-]{8,64}$/
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
 function isSafeDeviceKey(key: string): boolean {
@@ -29,7 +28,6 @@ function cleanDeviceTrims(raw: unknown): Record<string, number> {
 }
 
 function cleanSettings(raw: Record<string, unknown>, base: LunaJamSettings): LunaJamSettings {
-  const rawPeer = typeof raw.peerId === 'string' ? raw.peerId.trim() : ''
   return {
     serverUrl: typeof raw.serverUrl === 'string' ? normalizeServerUrl(raw.serverUrl) : base.serverUrl,
     defaultAllowGuestControl:
@@ -50,7 +48,7 @@ function cleanSettings(raw: Record<string, unknown>, base: LunaJamSettings): Lun
     discordShowPaused: typeof raw.discordShowPaused === 'boolean' ? raw.discordShowPaused : base.discordShowPaused,
     discordClientId:
       typeof raw.discordClientId === 'string' ? validateDiscordClientId(raw.discordClientId) : base.discordClientId,
-    peerId: PEER_RE.test(rawPeer) ? rawPeer : base.peerId,
+    peerId: cleanPeerId(raw.peerId) ?? base.peerId,
   }
 }
 
@@ -69,9 +67,6 @@ ReactiveStore.getPluginStorage<LunaJamSettings>('lunajam', defaultSettings)
     )
 
     const migrationPatch: Partial<LunaJamSettings> = {}
-    if (typeof rawStore.peerId !== 'string' || !PEER_RE.test(rawStore.peerId)) {
-      migrationPatch.peerId = merged.peerId
-    }
     if (
       typeof rawStore.serverUrl === 'string' &&
       (rawStore.serverUrl.trim().startsWith(LEGACY_LUNAJAM_URL) ||
@@ -82,6 +77,7 @@ ReactiveStore.getPluginStorage<LunaJamSettings>('lunajam', defaultSettings)
     if ((rawStore.defaultGuestAudioMode as unknown) === 'remote') {
       migrationPatch.defaultGuestAudioMode = 'synced'
     }
+    if (cleanPeerId(rawStore.peerId) === undefined) migrationPatch.peerId = merged.peerId
 
     if (Object.keys(migrationPatch).length > 0) persist(migrationPatch)
     if (Object.keys(overlay).length > 0) persist(overlay)

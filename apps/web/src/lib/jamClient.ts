@@ -1,8 +1,12 @@
 import {
   DEFAULT_HUB_URL,
   TRUSTED_LOOPBACK_PORTS,
+  applyQueuePatch,
+  cleanPeerId,
   decodeServerMsg,
   encodeMsg,
+  generatePeerId,
+  normalizeCode,
   normalizeHubUrl,
   parseJoinTarget,
   type AudioMode,
@@ -13,7 +17,6 @@ import {
   type Participant,
   type ParticipantProfile,
   type PlaybackAnchor,
-  type QueuePatchOp,
   type RoomState,
   type ServerMsg,
   type SyncProfile,
@@ -43,7 +46,6 @@ export interface WebSessionSnapshot {
   cid: string | null
   role: 'host' | 'guest' | null
   audioMode: AudioMode
-  syncProfile: SyncProfile
   room: RoomState | null
   displayName: string
   error: string | null
@@ -57,12 +59,13 @@ export interface WebSessionSnapshot {
   hardwareLatencyMs: number
   manualTrimMs: number
   audioStatus: 'remote' | 'preview-playing' | 'preview-ready' | 'no-preview' | 'autoplay-blocked'
-  lastActionLabel: string
 }
 
 const TRIM_STORAGE_KEY = 'ej:manualTrimMs'
 const NAME_STORAGE_KEY = 'ej:displayName'
 const HOST_TOKEN_STORAGE_KEY = 'ej:hostSession'
+const PEER_STORAGE_KEY = 'ej:peerId'
+const CONNECT_TIMEOUT_MS = 8000
 
 function safeStorageGet(key: string): string | null {
   try {
@@ -80,6 +83,25 @@ function safeStorageSet(key: string, value: string): void {
   }
 }
 
+function loadPeerId(): string {
+  const saved = cleanPeerId(safeStorageGet(PEER_STORAGE_KEY))
+  if (saved) return saved
+  const fresh = generatePeerId()
+  safeStorageSet(PEER_STORAGE_KEY, fresh)
+  return fresh
+}
+
+function loadHostSession(): { code: string; hostToken: string } | null {
+  try {
+    const saved = JSON.parse(safeStorageGet(HOST_TOKEN_STORAGE_KEY) ?? 'null') as { code?: unknown; hostToken?: unknown }
+    return typeof saved?.code === 'string' && typeof saved.hostToken === 'string'
+      ? { code: saved.code, hostToken: saved.hostToken }
+      : null
+  } catch {
+    return null
+  }
+}
+
 export function defaultWebHubUrl(): string {
   if (typeof window === 'undefined') return DEFAULT_HUB_URL
   if (window.location.protocol === 'https:' || window.location.protocol === 'http:') {
@@ -93,48 +115,6 @@ function toWsUrl(httpBase: string): string {
   return `${clean.replace(/^http/, 'ws')}/ws`
 }
 
-function applyQueuePatch(room: RoomState, rev: number, op: QueuePatchOp): RoomState {
-  const queue = [...room.queue]
-  let currentIndex = op.currentIndex
-  switch (op.kind) {
-    case 'add': {
-      if (op.insert === 'next' && room.currentIndex >= 0 && room.currentIndex < queue.length) {
-        queue.splice(room.currentIndex + 1, 0, ...op.tracks)
-      } else {
-        queue.push(...op.tracks)
-      }
-      break
-    }
-    case 'remove': {
-      const idx = queue.findIndex((t) => t.uid === op.uid)
-      if (idx >= 0) queue.splice(idx, 1)
-      break
-    }
-    case 'move': {
-      if (
-        op.fromIndex >= 0 &&
-        op.fromIndex < queue.length &&
-        op.toIndex >= 0 &&
-        op.toIndex < queue.length
-      ) {
-        const [item] = queue.splice(op.fromIndex, 1)
-        if (item) queue.splice(op.toIndex, 0, item)
-      }
-      break
-    }
-    case 'clear': {
-      queue.length = 0
-      currentIndex = -1
-      break
-    }
-    case 'select':
-      break
-    case 'replace':
-      return { ...room, queue: op.queue, queueRev: rev, currentIndex }
-  }
-  return { ...room, queue, queueRev: rev, currentIndex }
-}
-
 export class JamWebClient {
   private readonly clock = new ClockSync()
   private readonly controller = new DriftController('passive')
@@ -145,10 +125,12 @@ export class JamWebClient {
   private loadedPreviewUrl: string | null = null
   private pingTimer: ReturnType<typeof setTimeout> | null = null
   private tickTimer: ReturnType<typeof setInterval> | null = null
-  private pingSeq = 0
+  private connectTimer: ReturnType<typeof setTimeout> | null = null
   private lastTelemetryAt = 0
   private hostToken: string | null = null
   private hubUrl: string
+  private readonly defaultHub: string
+  private readonly peerId = loadPeerId()
 
   private state: WebSessionSnapshot
 
@@ -158,6 +140,7 @@ export class JamWebClient {
     hubUrlOverride?: string,
   ) {
     this.hubUrl = normalizeHubUrl(hubUrlOverride ?? defaultWebHubUrl())
+    this.defaultHub = this.hubUrl
     const savedTrim = Number(safeStorageGet(TRIM_STORAGE_KEY) ?? '0')
     const savedName = safeStorageGet(NAME_STORAGE_KEY) ?? 'Studio Listener'
 
@@ -166,7 +149,6 @@ export class JamWebClient {
       cid: null,
       role: null,
       audioMode: 'speaker',
-      syncProfile: 'passive',
       room: null,
       displayName: savedName,
       error: null,
@@ -180,7 +162,6 @@ export class JamWebClient {
       hardwareLatencyMs: 0,
       manualTrimMs: clampManualTrimMs(Number.isFinite(savedTrim) ? savedTrim : 0),
       audioStatus: 'remote',
-      lastActionLabel: 'Ready',
     }
   }
 
@@ -257,9 +238,27 @@ export class JamWebClient {
       this.ws = ws
       let settled = false
 
+      this.connectTimer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        ws.onopen = null
+        ws.onmessage = null
+        ws.onclose = null
+        ws.onerror = null
+        try {
+          ws.close()
+        } catch {
+          // Ignore close errors
+        }
+        this.ws = null
+        this.emit({ connection: 'disconnected', error: 'Unable to reach Jam hub' })
+        reject(new Error('WebSocket connection timeout'))
+      }, CONNECT_TIMEOUT_MS)
+
       ws.onopen = () => {
         if (settled) return
         settled = true
+        this.clearConnectTimer()
         this.emit({ connection: 'connected', error: null })
         this.clock.resetBurst()
         this.scheduleNextPing()
@@ -277,15 +276,22 @@ export class JamWebClient {
       ws.onerror = () => {
         if (!settled) {
           settled = true
+          this.clearConnectTimer()
           this.emit({ connection: 'disconnected', error: 'Unable to reach Jam hub' })
           reject(new Error('WebSocket connection error'))
         }
       }
 
       ws.onclose = () => {
+        this.clearConnectTimer()
         this.stopTimers()
         this.ws = null
-        this.emit({ connection: 'disconnected' })
+        const inRoom = Boolean(this.state.room)
+        if (inRoom) this.teardownAudio()
+        this.emit({
+          connection: 'disconnected',
+          ...(inRoom ? { error: 'Connection to the hub was lost. Leave and join again.' } : {}),
+        })
         if (!settled) {
           settled = true
           reject(new Error('Connection closed'))
@@ -294,7 +300,15 @@ export class JamWebClient {
     })
   }
 
+  private clearConnectTimer(): void {
+    if (this.connectTimer !== null) {
+      clearTimeout(this.connectTimer)
+      this.connectTimer = null
+    }
+  }
+
   private disconnectSocket(): void {
+    this.clearConnectTimer()
     this.stopTimers()
     if (this.ws) {
       try {
@@ -321,8 +335,8 @@ export class JamWebClient {
     const delay = this.clock.nextPingDelayMs()
     this.pingTimer = setTimeout(() => {
       if (!this.ws || this.ws.readyState !== 1) return
-      this.pingSeq += 1
-      this.send({ v: 3, t: 'clock.ping', seq: this.pingSeq, t0: this.clock.localNow() })
+      const ping = this.clock.nextPing()
+      this.send({ v: 3, t: 'clock.ping', seq: ping.seq, t0: ping.t0 })
       this.scheduleNextPing()
     }, delay)
   }
@@ -379,14 +393,7 @@ export class JamWebClient {
           room: msg.state,
           durationMs: track?.durationMs ?? 0,
           error: null,
-          lastActionLabel: msg.role === 'host' ? 'Session started' : 'Joined session',
         })
-        this.syncAudioSource()
-        return
-      }
-      case 'standby.promoted': {
-        this.hostToken = msg.hostToken
-        this.emit({ role: 'host', room: msg.state, error: null, lastActionLabel: 'Standby promoted' })
         this.syncAudioSource()
         return
       }
@@ -407,6 +414,10 @@ export class JamWebClient {
         const nextRoom = applyQueuePatch(this.state.room, msg.rev, msg.op)
         const track = nextRoom.queue[nextRoom.currentIndex]
         this.emit({ room: nextRoom, durationMs: track?.durationMs ?? 0 })
+        if (this.state.role === 'host' && track && track.uid !== nextRoom.anchor.trackUid) {
+          this.emitHostAnchor({ posMs: 0 })
+          return
+        }
         this.syncAudioSource()
         return
       }
@@ -438,12 +449,15 @@ export class JamWebClient {
       case 'room.ended': {
         this.teardownAudio()
         this.hostToken = null
+        safeStorageSet(HOST_TOKEN_STORAGE_KEY, '')
         this.emit({
           room: null,
           role: null,
           positionMs: 0,
           durationMs: 0,
-          notice: `Session ended (${msg.reason})`,
+          ...(msg.reason === 'banned'
+            ? { error: 'You were removed from this session' }
+            : { notice: `Session ended (${msg.reason})` }),
         })
         return
       }
@@ -511,9 +525,22 @@ export class JamWebClient {
       this.loadedPreviewUrl = track.previewUrl
       el.src = track.previewUrl
     }
-    this.emit({
-      audioStatus: room.anchor.playing ? 'preview-playing' : 'preview-ready',
-    })
+    this.onTick()
+  }
+
+  private emitProgress(
+    positionMs: number,
+    driftMs: number,
+    audioStatus?: WebSessionSnapshot['audioStatus'],
+  ): void {
+    if (
+      positionMs === this.state.positionMs &&
+      driftMs === this.state.driftMs &&
+      (audioStatus === undefined || audioStatus === this.state.audioStatus)
+    ) {
+      return
+    }
+    this.emit({ positionMs, driftMs, ...(audioStatus ? { audioStatus } : {}) })
   }
 
   private onTick(): void {
@@ -530,8 +557,14 @@ export class JamWebClient {
       trackDurationMs: trackDuration,
     })
 
+    if (this.state.role === 'host' && room.anchor.playing && trackDuration > 0 && expectedMs >= trackDuration) {
+      if (room.currentIndex < room.queue.length - 1) this.nextTrack()
+      else this.emitHostAnchor({ playing: false, posMs: trackDuration })
+      return
+    }
+
     if (this.state.audioMode !== 'synced' || !track?.previewUrl || !this.audioEl) {
-      this.emit({ positionMs: Math.round(expectedMs), driftMs: 0 })
+      this.emitProgress(Math.round(expectedMs), 0)
       return
     }
 
@@ -542,13 +575,13 @@ export class JamWebClient {
 
     if (!room.anchor.playing || room.anchor.hostAdPaused) {
       if (!el.paused) el.pause()
-      this.emit({ positionMs: Math.round(expectedMs), driftMs: 0, audioStatus: 'preview-ready' })
+      this.emitProgress(Math.round(expectedMs), 0, 'preview-ready')
       return
     }
 
     if (expectedMs >= previewDurMs) {
       if (!el.paused) el.pause()
-      this.emit({ positionMs: Math.round(expectedMs), driftMs: 0, audioStatus: 'preview-ready' })
+      this.emitProgress(Math.round(expectedMs), 0, 'preview-ready')
       return
     }
 
@@ -577,7 +610,7 @@ export class JamWebClient {
     }
 
     const driftMs = Math.round(action.filteredErrorMs * 10) / 10
-    this.emit({ positionMs: Math.round(expectedMs), driftMs })
+    this.emitProgress(Math.round(expectedMs), driftMs)
 
     const nowWall = Date.now()
     if (nowWall - this.lastTelemetryAt >= 1000) {
@@ -622,11 +655,11 @@ export class JamWebClient {
     audioMode?: AudioMode
   }): Promise<boolean> {
     try {
-      await this.connectSocket()
+      await this.connectSocket(this.defaultHub)
       const audioMode = opts.audioMode ?? this.state.audioMode
       const syncProfile: SyncProfile = audioMode === 'synced' ? 'pi-rate' : 'passive'
       this.controller.setProfile(syncProfile)
-      this.emit({ audioMode, syncProfile })
+      this.emit({ audioMode })
 
       const queue = opts.starterTrack ? [opts.starterTrack] : []
       const nowSrv = this.clock.serverNow()
@@ -665,10 +698,10 @@ export class JamWebClient {
     }
 
     try {
-      await this.connectSocket(parsed.serverUrl)
+      await this.connectSocket(parsed.serverUrl ?? this.defaultHub)
       const syncProfile: SyncProfile = audioMode === 'synced' ? 'pi-rate' : 'passive'
       this.controller.setProfile(syncProfile)
-      this.emit({ audioMode, syncProfile })
+      this.emit({ audioMode })
 
       let code = parsed.token
       if (code.startsWith('s_')) {
@@ -681,6 +714,25 @@ export class JamWebClient {
         code = summary.code
       }
 
+      const own = loadHostSession()
+      if (own?.code === normalizeCode(code) && (await this.roomExists(code))) {
+        this.send({
+          v: 3,
+          t: 'room.create',
+          code,
+          hostToken: own.hostToken,
+          profile: this.buildProfile(),
+          syncProfile,
+          audioMode,
+          allowGuestControl: true,
+          allowGuestAdd: true,
+          queue: [],
+          currentIndex: -1,
+          anchor: { epochSeq: 1, trackUid: null, playing: false, anchorPosMs: 0, anchorServerMs: this.clock.serverNow() },
+        })
+        return true
+      }
+
       this.send({
         v: 3,
         t: 'room.join',
@@ -688,8 +740,17 @@ export class JamWebClient {
         profile: this.buildProfile(),
         syncProfile,
         audioMode,
+        peerId: this.peerId,
       })
       return true
+    } catch {
+      return false
+    }
+  }
+
+  private async roomExists(code: string): Promise<boolean> {
+    try {
+      return (await this.fetchFn(`${this.hubUrl}/api/rooms/${encodeURIComponent(code)}`)).ok
     } catch {
       return false
     }
@@ -698,11 +759,19 @@ export class JamWebClient {
   setAudioMode(mode: AudioMode): void {
     const syncProfile: SyncProfile = mode === 'synced' ? 'pi-rate' : 'passive'
     this.controller.setProfile(syncProfile)
-    this.emit({ audioMode: mode, syncProfile })
+    this.emit({ audioMode: mode })
     this.syncAudioSource()
     if (this.state.room) {
       this.send({ v: 3, t: 'room.mode', audioMode: mode, syncProfile })
     }
+  }
+
+  unlockAudio(): void {
+    if (!this.audioEl || this.state.audioMode !== 'synced') return
+    void this.audioEl.play().then(
+      () => this.emit({ audioStatus: 'preview-playing' }),
+      () => this.emit({ audioStatus: 'autoplay-blocked' }),
+    )
   }
 
   private emitHostAnchor(patch: {
@@ -807,10 +876,6 @@ export class JamWebClient {
 
   removeTrack(uid: string): void {
     this.send({ v: 3, t: 'queue.remove', uid })
-  }
-
-  moveTrack(fromIndex: number, toIndex: number): void {
-    this.send({ v: 3, t: 'queue.move', fromIndex, toIndex })
   }
 
   selectQueueIndex(index: number): void {

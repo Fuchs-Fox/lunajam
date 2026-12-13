@@ -6,7 +6,6 @@
   "main": "./dist/server.mjs",
   "dependencies": {
     "@everything-jam/protocol": "*",
-    "@everything-jam/sync-engine": "*",
     "ws": "^8.22.2"
   },
   "scripts": {

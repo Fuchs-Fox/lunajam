@@ -2,7 +2,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { encodeMsg, type ClientMsg, type RoomState, type ServerMsg } from '@everything-jam/protocol'
+import { encodeMsg, type CanonicalTrack, type ClientMsg, type RoomState, type ServerMsg } from '@everything-jam/protocol'
 import { App } from '../src/App.js'
 import { JamWebClient, type WsLike } from '../src/lib/jamClient.js'
 
@@ -26,6 +26,45 @@ class FakeWs implements WsLike {
 
   emitServer(msg: ServerMsg): void {
     this.onmessage?.({ data: encodeMsg(msg) })
+  }
+}
+
+class FakeAudio {
+  static blocked = false
+  src = ''
+  paused = true
+  duration = 30
+  currentTime = 0
+  readyState = 4
+  playbackRate = 1
+  preservesPitch = true
+  preload = ''
+  crossOrigin = ''
+  playCalls = 0
+
+  addEventListener(): void {}
+  removeAttribute(): void {}
+  load(): void {}
+  pause(): void {
+    this.paused = true
+  }
+  play(): Promise<void> {
+    this.playCalls += 1
+    if (FakeAudio.blocked) return Promise.reject(new DOMException('NotAllowedError'))
+    this.paused = false
+    return Promise.resolve()
+  }
+}
+
+async function withFakeAudio(run: () => Promise<void>): Promise<void> {
+  const scope = globalThis as unknown as { Audio?: unknown }
+  const original = scope.Audio
+  scope.Audio = FakeAudio
+  try {
+    await run()
+  } finally {
+    scope.Audio = original
+    FakeAudio.blocked = false
   }
 }
 
@@ -388,5 +427,477 @@ describe('@everything-jam/web studio console', () => {
       document.execCommand = original.execCommand
     }
     client.dispose()
+  })
+
+  const shortTrack = (uid: string, durationMs = 60_000): CanonicalTrack => ({
+    uid,
+    title: 'Short One',
+    artist: 'Someone',
+    durationMs,
+    isrc: 'USRC17607839',
+    ids: { tidal: '77654321' },
+    coverUrl: 'https://resources.tidal.com/images/abc/320x320.jpg',
+    previewUrl: 'https://cdns-preview-0.dzcdn.net/stream/abc.mp3',
+    addedBy: { cid: 'c_host', name: 'Studio Listener', avatarUrl: null, platform: 'web' },
+  })
+  const roomAt = (anchorPosMs: number, queue: CanonicalTrack[], currentIndex = 0): RoomState => ({
+    ...hostRoom,
+    queue,
+    currentIndex,
+    anchor: {
+      epochSeq: 1,
+      trackUid: queue[currentIndex]!.uid,
+      playing: true,
+      anchorPosMs,
+      anchorServerMs: Date.now(),
+    },
+  })
+  const anchorsSent = (ws: FakeWs) =>
+    ws.sent.flatMap((m) => (m.t === 'anchor.update' ? [m.anchor] : []))
+
+  it('moves a browser host on when a track ends, pauses at the end of the last one, and follows a track change it did not make', async () => {
+    const ws = new FakeWs()
+    const client = new JamWebClient(
+      () => ws,
+      async () => new Response('not found', { status: 404 }),
+      'https://jam.sn0w13.de',
+    )
+    vi.useFakeTimers()
+
+    try {
+      act(() => {
+        void client.joinSession('K7M4P9Q2')
+      })
+      act(() => {
+        ws.onopen?.({})
+      })
+      const enter = (state: RoomState) => {
+        act(() => {
+          ws.emitServer({ v: 3, t: 'room.joined', role: 'host', state })
+        })
+      }
+      const tick = async () => {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(250)
+        })
+      }
+
+      enter(roomAt(0, [shortTrack('t_1'), shortTrack('t_2')]))
+      await tick()
+      expect(anchorsSent(ws)).toHaveLength(0)
+
+      enter(roomAt(60_000, [shortTrack('t_1'), shortTrack('t_2')]))
+      await tick()
+      expect(ws.sent.filter((m) => m.t === 'queue.select')).toEqual([{ v: 3, t: 'queue.select', index: 1 }])
+      expect(anchorsSent(ws)).toEqual([expect.objectContaining({ trackUid: 't_2', playing: true, anchorPosMs: 0 })])
+
+      enter(roomAt(60_000, [shortTrack('t_1'), shortTrack('t_2')], 1))
+      await tick()
+      expect(anchorsSent(ws)).toHaveLength(2)
+      expect(anchorsSent(ws)[1]).toMatchObject({ trackUid: 't_2', playing: false })
+      expect(client.snapshot().positionMs).toBe(60_000)
+
+      act(() => {
+        ws.emitServer({ v: 3, t: 'queue.patch', rev: 2, op: { kind: 'select', currentIndex: 0 } })
+      })
+      expect(client.snapshot().room?.currentIndex).toBe(0)
+      expect(anchorsSent(ws)).toHaveLength(3)
+      expect(anchorsSent(ws)[2]).toMatchObject({ trackUid: 't_1', anchorPosMs: 0, playing: false })
+    } finally {
+      vi.useRealTimers()
+    }
+    client.dispose()
+  })
+
+  it('leaves the anchor alone when a guest sees the current track change', async () => {
+    const ws = new FakeWs()
+    const client = new JamWebClient(
+      () => ws,
+      async () => new Response('not found', { status: 404 }),
+      'https://jam.sn0w13.de',
+    )
+    vi.useFakeTimers()
+
+    try {
+      act(() => {
+        void client.joinSession('K7M4P9Q2')
+      })
+      act(() => {
+        ws.onopen?.({})
+        ws.emitServer({ v: 3, t: 'room.joined', role: 'guest', state: roomAt(0, [shortTrack('t_1'), shortTrack('t_2')]) })
+      })
+      act(() => {
+        ws.emitServer({ v: 3, t: 'queue.patch', rev: 2, op: { kind: 'select', currentIndex: 1 } })
+      })
+      expect(client.snapshot().room?.currentIndex).toBe(1)
+      expect(anchorsSent(ws)).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
+    client.dispose()
+  })
+
+  it('says so and stops the preview when the connection drops inside a room', async () => {
+    const ws = new FakeWs()
+    const client = await openHostRoom(ws)
+
+    act(() => {
+      ws.onclose?.({})
+    })
+
+    expect(client.snapshot().connection).toBe('disconnected')
+    expect(client.snapshot().room).not.toBeNull()
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      'Connection to the hub was lost. Leave and join again.',
+    )
+    expect(buttonNamed(container, 'End Jam').disabled).toBe(false)
+    client.dispose()
+  })
+
+  it('offers Play to unlock preview audio the browser blocked, even for a guest without control', async () => {
+    const ws = new FakeWs()
+    let client!: JamWebClient
+    await withFakeAudio(async () => {
+      client = new JamWebClient(
+        () => ws,
+        async () => new Response('not found', { status: 404 }),
+        'https://jam.sn0w13.de',
+      )
+      await act(async () => {
+        root.render(<App client={client} />)
+      })
+      vi.useFakeTimers()
+      FakeAudio.blocked = true
+
+      try {
+        act(() => {
+          void client.joinSession('K7M4P9Q2', 'synced')
+        })
+        await act(async () => {
+          ws.onopen?.({})
+          await vi.advanceTimersByTimeAsync(0)
+        })
+        act(() => {
+          ws.emitServer({
+            v: 3,
+            t: 'room.joined',
+            role: 'guest',
+            state: { ...roomAt(0, [shortTrack('t_1')]), allowGuestControl: false },
+          })
+        })
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(250)
+        })
+
+        expect(client.snapshot().audioStatus).toBe('autoplay-blocked')
+        const play = buttonNamed(container, 'Play')
+        expect(play.disabled).toBe(false)
+
+        await act(async () => {
+          FakeAudio.blocked = false
+          play.click()
+          await vi.advanceTimersByTimeAsync(0)
+        })
+
+        expect(client.snapshot().audioStatus).toBe('preview-playing')
+        expect(buttonNamed(container, 'Pause')).toBe(play)
+        expect(ws.sent.filter((m) => m.t === 'playback.control')).toHaveLength(0)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+    client.dispose()
+  })
+
+  it('sends one seek for a whole scrubber drag', async () => {
+    const ws = new FakeWs()
+    const client = await openHostRoom(ws)
+    await act(async () => {
+      ws.emitServer({ v: 3, t: 'room.state', state: roomAt(0, [shortTrack('t_1')]) })
+    })
+    const range = container.querySelector('input[aria-label="Playback position"]') as HTMLInputElement
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+
+    await act(async () => {
+      for (const value of ['10000', '20000', '30000']) {
+        setValue.call(range, value)
+        range.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+    })
+    expect(anchorsSent(ws)).toHaveLength(0)
+    expect(container.querySelector('.ej-time-row')?.textContent).toContain('0:30.0')
+
+    await act(async () => {
+      range.dispatchEvent(new Event('pointerup', { bubbles: true }))
+    })
+    expect(anchorsSent(ws)).toEqual([expect.objectContaining({ trackUid: 't_1', anchorPosMs: 30_000 })])
+    client.dispose()
+  })
+
+  it('keeps working on a join link with broken percent-encoding', async () => {
+    window.history.replaceState({}, '', '/join/100%')
+    const client = new JamWebClient(
+      () => new FakeWs(),
+      async () => new Response('not found', { status: 404 }),
+      'https://jam.sn0w13.de',
+    )
+
+    try {
+      await act(async () => {
+        root.render(<App client={client} />)
+      })
+      expect((container.querySelector('#join-code-input') as HTMLInputElement).value).toBe('100%')
+      expect(container.textContent).toContain('Everything-Jam')
+    } finally {
+      window.history.replaceState({}, '', '/')
+    }
+    client.dispose()
+  })
+
+  it('starts a new room on the page hub after an invite link pointed somewhere else', async () => {
+    const sockets: FakeWs[] = []
+    const urls: string[] = []
+    const client = new JamWebClient(
+      (url) => {
+        const ws = new FakeWs()
+        urls.push(url)
+        sockets.push(ws)
+        return ws
+      },
+      async () => new Response('not found', { status: 404 }),
+      'https://jam.example',
+    )
+
+    await act(async () => {
+      void client.joinSession('https://other-hub.example/join/K7M4P9Q2')
+    })
+    await act(async () => {
+      sockets[0]!.onopen?.({})
+    })
+    await act(async () => {
+      sockets[0]!.emitServer({ v: 3, t: 'error', code: 'room_not_found', message: 'Session does not exist or has ended' })
+    })
+    expect(client.snapshot().error).toBe('Session does not exist or has ended')
+
+    await act(async () => {
+      void client.createRoom({ allowGuestControl: true, allowGuestAdd: true })
+    })
+    await act(async () => {
+      sockets[1]!.onopen?.({})
+    })
+
+    expect(urls).toEqual(['wss://other-hub.example/ws', 'wss://jam.example/ws'])
+    expect(sockets[0]!.readyState).toBe(3)
+    expect(sockets[1]!.sent.some((m) => m.t === 'room.create')).toBe(true)
+    client.dispose()
+  })
+
+  it('gives up on a hub that never answers', async () => {
+    const client = new JamWebClient(
+      () => new FakeWs(),
+      async () => new Response('not found', { status: 404 }),
+      'https://jam.example',
+    )
+    vi.useFakeTimers()
+
+    try {
+      let outcome = 'pending'
+      act(() => {
+        void client.joinSession('K7M4P9Q2').then((ok) => (outcome = String(ok)))
+      })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(7999)
+      })
+      expect(outcome).toBe('pending')
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1)
+      })
+      expect(outcome).toBe('false')
+      expect(client.snapshot()).toMatchObject({ connection: 'disconnected', error: 'Unable to reach Jam hub' })
+    } finally {
+      vi.useRealTimers()
+    }
+    client.dispose()
+  })
+
+  it('tells a removed guest with an alert instead of a notice', async () => {
+    const ws = new FakeWs()
+    const client = await openHostRoom(ws)
+
+    await act(async () => {
+      ws.emitServer({ v: 3, t: 'room.ended', reason: 'banned' })
+    })
+
+    expect(client.snapshot()).toMatchObject({
+      room: null,
+      error: 'You were removed from this session',
+      notice: null,
+    })
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('You were removed from this session')
+    client.dispose()
+  })
+
+  it('sends nothing new to the page while a paused room stands still', async () => {
+    const ws = new FakeWs()
+    let client!: JamWebClient
+    await withFakeAudio(async () => {
+      client = new JamWebClient(
+        () => ws,
+        async () => new Response('not found', { status: 404 }),
+        'https://jam.sn0w13.de',
+      )
+      vi.useFakeTimers()
+
+      try {
+        act(() => {
+          void client.joinSession('K7M4P9Q2', 'synced')
+        })
+        await act(async () => {
+          ws.onopen?.({})
+          await vi.advanceTimersByTimeAsync(0)
+        })
+        const live = roomAt(0, [shortTrack('t_1')])
+        act(() => {
+          ws.emitServer({
+            v: 3,
+            t: 'room.joined',
+            role: 'guest',
+            state: { ...live, anchor: { ...live.anchor, playing: false } },
+          })
+        })
+        const updates: number[] = []
+        client.subscribe(() => updates.push(1))
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2000)
+        })
+
+        expect(updates).toHaveLength(0)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+    client.dispose()
+  })
+
+  it('says so instead of opening an empty room when the starter track cannot be resolved', async () => {
+    const ws = new FakeWs()
+    const client = new JamWebClient(
+      () => ws,
+      async () =>
+        new Response(JSON.stringify({ error: 'track_not_found' }), {
+          status: 404,
+          headers: { 'content-type': 'application/json' },
+        }),
+      'https://jam.sn0w13.de',
+    )
+
+    await act(async () => {
+      root.render(<App client={client} />)
+    })
+    await typeInto(container.querySelector('#starter-track') as HTMLInputElement, 'no such song anywhere')
+    await act(async () => {
+      buttonNamed(container, 'Start Jam Room').click()
+      await new Promise((r) => setTimeout(r, 10))
+    })
+
+    expect(container.textContent).toContain('No matching track found for this query or URL.')
+    expect(client.snapshot().room).toBeNull()
+    expect(ws.sent).toHaveLength(0)
+    expect(buttonNamed(container, 'Start Jam Room').disabled).toBe(false)
+    client.dispose()
+  })
+
+  it('sends one stored device id with every join', async () => {
+    const sockets: FakeWs[] = []
+    const make = () =>
+      new JamWebClient(
+        () => {
+          const socket = new FakeWs()
+          sockets.push(socket)
+          queueMicrotask(() => socket.onopen?.({}))
+          return socket
+        },
+        async () => new Response('not found', { status: 404 }),
+        'https://jam.example',
+      )
+    const joinSent = (socket: FakeWs) => socket.sent.find((m) => m.t === 'room.join')
+
+    localStorage.setItem('ej:peerId', 'peer_web_device_01')
+    const first = make()
+    expect(await first.joinSession('K7M4P9Q2')).toBe(true)
+    expect(joinSent(sockets[0]!)).toMatchObject({ peerId: 'peer_web_device_01' })
+    first.dispose()
+
+    localStorage.removeItem('ej:peerId')
+    const second = make()
+    expect(await second.joinSession('K7M4P9Q2')).toBe(true)
+    const minted = localStorage.getItem('ej:peerId')
+    expect(minted).toMatch(/^[A-Za-z0-9_-]{32}$/)
+    expect(joinSent(sockets[1]!)).toMatchObject({ peerId: minted })
+    second.dispose()
+  })
+
+  it('takes its own room back as host while the relay still has it, and joins as a listener once it is gone', async () => {
+    const sockets: FakeWs[] = []
+    const lookups: string[] = []
+    let roomOnRelay = true
+    const make = () =>
+      new JamWebClient(
+        () => {
+          const socket = new FakeWs()
+          sockets.push(socket)
+          queueMicrotask(() => socket.onopen?.({}))
+          return socket
+        },
+        async (input) => {
+          const url = String(input)
+          if (url.includes('/api/rooms/')) {
+            lookups.push(url)
+            return roomOnRelay ? new Response('{}') : new Response('not found', { status: 404 })
+          }
+          return new Response('not found', { status: 404 })
+        },
+        'https://jam.example',
+      )
+    const sent = (socket: FakeWs) => socket.sent.find((m) => m.t === 'room.join' || m.t === 'room.create')
+
+    localStorage.setItem(
+      'ej:hostSession',
+      JSON.stringify({ code: 'K7M4P9Q2', hostToken: 'tok_own_room_1234567890abcdefghij' }),
+    )
+    const first = make()
+    expect(await first.joinSession('K7M4-P9Q2')).toBe(true)
+    expect(sent(sockets[0]!)).toMatchObject({
+      t: 'room.create',
+      code: 'K7M4P9Q2',
+      hostToken: 'tok_own_room_1234567890abcdefghij',
+    })
+    act(() => {
+      sockets[0]!.emitServer({ v: 3, t: 'room.ended', reason: 'host_ended' })
+    })
+    expect(localStorage.getItem('ej:hostSession')).toBe('')
+    first.dispose()
+
+    roomOnRelay = false
+    localStorage.setItem(
+      'ej:hostSession',
+      JSON.stringify({ code: 'K7M4P9Q2', hostToken: 'tok_own_room_1234567890abcdefghij' }),
+    )
+    const second = make()
+    expect(await second.joinSession('K7M4-P9Q2')).toBe(true)
+    expect(sent(sockets[1]!)).toMatchObject({ t: 'room.join', code: 'K7M4P9Q2' })
+    expect(lookups).toEqual([
+      'https://jam.example/api/rooms/K7M4P9Q2',
+      'https://jam.example/api/rooms/K7M4P9Q2',
+    ])
+    second.dispose()
+
+    const other = make()
+    expect(await other.joinSession('ABCD-EFGH')).toBe(true)
+    expect(sent(sockets[2]!)).toMatchObject({ t: 'room.join', code: 'ABCDEFGH' })
+    expect(lookups).toHaveLength(2)
+    other.dispose()
   })
 })

@@ -83,6 +83,94 @@ describe('SessionClient connection handling', () => {
     client.dispose()
   })
 
+  it('drops a standby that the relay closed once the join ends in a terminal error', async () => {
+    const { sockets, factory } = makeFactory()
+    const client = new SessionClient(factory, fetch)
+    const server = (msg: Record<string, unknown>) =>
+      sockets[0]!.onmessage?.({ data: JSON.stringify({ v: 3, ...msg }) })
+
+    client.openStandby(standby)
+    open(sockets[0]!)
+    server({ t: 'standby.ready', standbyId: 's_room123456', code: 'K7M4P9Q2' })
+    expect(client.snapshot().standbyId).toBe('s_room123456')
+
+    expect(
+      await client.joinRoom({
+        input: 'WXYZ-2345',
+        serverUrl: standby.serverUrl,
+        profile,
+        syncProfile: 'pi-rate',
+        audioMode: 'synced',
+      }),
+    ).toBe(true)
+    server({ t: 'error', code: 'room_not_found', message: 'Session does not exist or has ended' })
+
+    expect(client.snapshot()).toMatchObject({
+      status: 'idle',
+      standbyId: null,
+      standbyCode: null,
+      error: 'Session does not exist or has ended',
+    })
+    client.openStandby(standby)
+    expect(factory).toHaveBeenCalledTimes(2)
+    client.dispose()
+  })
+
+  it('drops a relay error that does not end the session by itself', async () => {
+    const { sockets, factory } = makeFactory()
+    const client = new SessionClient(factory, fetch)
+    const server = (msg: Record<string, unknown>) =>
+      sockets[0]!.onmessage?.({ data: JSON.stringify({ v: 3, ...msg }) })
+
+    client.createRoom({
+      serverUrl: standby.serverUrl,
+      profile,
+      syncProfile: 'pi-rate',
+      allowGuestControl: true,
+      queue: [],
+      currentIndex: -1,
+      anchor: { epochSeq: 1, trackUid: null, playing: false, anchorPosMs: 0, anchorServerMs: 1 },
+    })
+    open(sockets[0]!)
+    server({
+      t: 'room.joined',
+      role: 'host',
+      hostToken: 'token',
+      state: {
+        code: 'K7M4P9Q2',
+        hostCid: 'c_1',
+        allowGuestControl: true,
+        allowGuestAdd: true,
+        participants: [
+          {
+            cid: 'c_1',
+            name: 'Host',
+            avatarUrl: null,
+            platform: 'tidal',
+            role: 'host',
+            audioMode: 'synced',
+            syncProfile: 'pi-rate',
+            canAddTracks: true,
+          },
+        ],
+        queue: [],
+        queueRev: 1,
+        currentIndex: -1,
+        anchor: { epochSeq: 1, trackUid: null, playing: false, anchorPosMs: 0, anchorServerMs: 1 },
+      },
+    })
+    expect(client.snapshot().status).toBe('connected')
+
+    server({ t: 'error', code: 'rate_limited', message: 'Too many messages' })
+    expect(client.snapshot().error).toBe('Too many messages')
+    expect(client.snapshot().status).toBe('connected')
+    await vi.advanceTimersByTimeAsync(7999)
+    expect(client.snapshot().error).toBe('Too many messages')
+    await vi.advanceTimersByTimeAsync(1)
+    expect(client.snapshot().error).toBeNull()
+    client.dispose()
+  })
+
   it('keeps backing off when sockets open and close without ever reaching a session', async () => {
     const { sockets, factory } = makeFactory()
     const client = new SessionClient(factory, fetch)
@@ -166,6 +254,67 @@ describe('SessionClient connection handling', () => {
       'https://jam.example/api/rooms/s_abcdefghijklmnop',
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     )
+    client.dispose()
+  })
+
+  it('sends the device id with every join, again after a reconnect, and refuses another Jam while one is open', async () => {
+    const { sockets, factory } = makeFactory()
+    const client = new SessionClient(factory)
+    const joins = (index: number) =>
+      sockets[index]!.sent.filter((raw) => raw.includes('"room.join"')).map((raw) => JSON.parse(raw))
+    const join = {
+      input: 'K7M4-P9Q2',
+      serverUrl: 'https://jam.example',
+      profile,
+      syncProfile: 'passive' as const,
+      audioMode: 'speaker' as const,
+    }
+    const guestRoom = {
+      code: 'K7M4P9Q2',
+      hostCid: 'c_host',
+      allowGuestControl: true,
+      allowGuestAdd: true,
+      participants: [
+        {
+          cid: 'c_host',
+          name: 'Host',
+          avatarUrl: null,
+          platform: 'tidal',
+          role: 'host',
+          audioMode: 'synced',
+          syncProfile: 'pi-rate',
+          canAddTracks: true,
+        },
+      ],
+      queue: [],
+      queueRev: 1,
+      currentIndex: -1,
+      anchor: { epochSeq: 1, trackUid: null, playing: false, anchorPosMs: 0, anchorServerMs: 1 },
+    }
+
+    expect(await client.joinRoom({ ...join, peerId: 'peer_device_0001' })).toBe(true)
+    open(sockets[0]!)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(joins(0)).toEqual([expect.objectContaining({ t: 'room.join', code: 'K7M4P9Q2', peerId: 'peer_device_0001' })])
+
+    sockets[0]!.onmessage?.({ data: JSON.stringify({ v: 3, t: 'welcome', cid: 'c_me', serverTs: 1 }) })
+    sockets[0]!.onmessage?.({ data: JSON.stringify({ v: 3, t: 'room.joined', role: 'guest', state: guestRoom }) })
+    expect(client.snapshot().room?.code).toBe('K7M4P9Q2')
+
+    drop(sockets[0]!)
+    await vi.advanceTimersByTimeAsync(600)
+    open(sockets[1]!)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(joins(1)).toEqual(joins(0))
+
+    expect(await client.joinRoom({ ...join, input: 'ABCD-EFGH', peerId: 'peer_device_0002' })).toBe(false)
+    expect(await client.joinRoom({ ...join, input: 's_abcdefghijklmnop' })).toBe(false)
+    expect(client.snapshot()).toMatchObject({ error: 'Leave the current Jam first', room: { code: 'K7M4P9Q2' } })
+    expect(factory).toHaveBeenCalledTimes(2)
+    expect(sockets[1]!.sent.filter((raw) => raw.includes('"room.join"'))).toHaveLength(1)
+
+    expect(await client.joinRoom({ ...join, input: 'K7M4-P9Q2', peerId: 'peer_device_0001' })).toBe(true)
+    expect(client.snapshot().error).toBeNull()
     client.dispose()
   })
 })

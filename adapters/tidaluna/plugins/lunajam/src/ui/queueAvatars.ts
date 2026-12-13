@@ -5,6 +5,7 @@ import type { SessionClient } from '../session/client'
 import { avatarColor, initialsFor } from './Avatar'
 import { openParticipantMenu } from './participantMenu'
 import { findPlayQueueAside } from './queueHeader'
+import { hideTip, showTip } from './tooltip'
 
 type FiberNode = {
   memoizedProps?: Record<string, unknown>
@@ -88,13 +89,17 @@ function renderAvatarBadge(
   const wrap = document.createElement('button')
   wrap.type = 'button'
   wrap.className = `lj-root lj-track-avatar${muted ? ' is-muted-add' : ''}`
-  wrap.setAttribute('data-tooltip', `Added by ${track.addedBy.name}`)
   wrap.setAttribute('data-lj-uid', track.uid)
   wrap.setAttribute('aria-label', `Added by ${track.addedBy.name}`)
   wrap.addEventListener('mousedown', (ev) => ev.stopPropagation())
+  wrap.addEventListener('mouseenter', () => showTip(wrap, `Added by ${track.addedBy.name}`))
+  wrap.addEventListener('mouseleave', hideTip)
+  wrap.addEventListener('focus', () => showTip(wrap, `Added by ${track.addedBy.name}`, 0))
+  wrap.addEventListener('blur', hideTip)
   wrap.addEventListener('click', (ev) => {
     ev.stopPropagation()
     ev.preventDefault()
+    hideTip()
     onInspect(wrap)
   })
 

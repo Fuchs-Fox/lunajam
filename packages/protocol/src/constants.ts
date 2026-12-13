@@ -9,6 +9,7 @@ export const ROOM_CODE_LENGTH = 8
 export const MAX_QUEUE_TRACKS = 500
 export const MAX_BATCH_ADD = 100
 export const MAX_PARTICIPANTS = 64
+export const MAX_MESSAGE_CHARS = 4 * 1024 * 1024
 
 export const COVER_DOMAINS = [
   'resources.tidal.com',

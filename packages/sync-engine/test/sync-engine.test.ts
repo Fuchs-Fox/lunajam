@@ -70,6 +70,39 @@ describe('@everything-jam/sync-engine', () => {
     expect(clock.suspendResetCount()).toBe(1)
     expect(clock.isLocked()).toBe(false)
     expect(clock.nextPingDelayMs()).toBe(0)
+    expect(Math.abs(clock.offsetMs() - (trueOffset + (mono - 1_000) * skewRatio))).toBeLessThan(3)
+  })
+
+  it('keeps the last offset as its seed after a sleep until the next pong arrives', () => {
+    let mono = 5_000
+    let wall = 1_795_400_000_000
+    const clock = new ClockSync({ nowWall: () => wall, nowMono: () => mono })
+    const ping = (seq: number) => {
+      const t0 = clock.localNow()
+      const t1 = wall + 5_000 + 10
+      mono += 21
+      wall += 21
+      return clock.ingestPong({ seq, t0, t1, t2: t1 + 1 }, clock.localNow())
+    }
+
+    expect(clock.offsetMs()).toBe(0)
+    clock.seedFromWelcome(wall + 5_000)
+    expect(clock.offsetMs()).toBe(5_000)
+
+    ping(1)
+    ping(2)
+    expect(clock.isLocked()).toBe(true)
+    const before = clock.offsetMs()
+
+    mono += 10
+    wall += 3_600_010
+    expect(clock.localNow()).toBe(wall)
+    expect(clock.isLocked()).toBe(false)
+    expect(Math.abs(clock.offsetMs() - before)).toBeLessThan(1)
+
+    ping(3)
+    expect(clock.isLocked()).toBe(true)
+    expect(Math.abs(clock.offsetMs() - before)).toBeLessThan(3)
   })
 
   it('aligns acoustic wavefronts across wired host and Bluetooth guest output latencies', () => {

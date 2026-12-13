@@ -142,6 +142,7 @@ export type ClientMsg =
       profile: ParticipantProfile
       syncProfile: SyncProfile
       audioMode: AudioMode
+      peerId?: string
     }
   | { v: 3; t: 'room.leave' }
   | { v: 3; t: 'room.end' }

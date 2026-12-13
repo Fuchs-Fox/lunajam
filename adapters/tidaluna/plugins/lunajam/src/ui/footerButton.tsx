@@ -107,10 +107,6 @@ export class FooterButtonMount {
     this.sync()
   }
 
-  getAnchorEl(): HTMLElement | null {
-    return this.buttonEl ?? this.container
-  }
-
   private cleanupStrays(): void {
     if (typeof document === 'undefined') return
     for (const el of document.querySelectorAll('.lj-footer-mount, .lj-footer-host')) {

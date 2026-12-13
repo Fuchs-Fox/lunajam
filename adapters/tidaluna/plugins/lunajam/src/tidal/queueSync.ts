@@ -119,6 +119,8 @@ export class TidalQueueSync {
   private hostRoomUids = new Set<string>()
   private hostCurrentUid: string | null = null
   private lastObservedElements: unknown = null
+  private lastReconcileSig = ''
+  private ownReplaceEcho = false
   private contextBtn: ReturnType<typeof ContextMenu.addButton>
 
   constructor(
@@ -134,7 +136,7 @@ export class TidalQueueSync {
       onGuestMove: (fromIndex: number, toIndex: number) => void
       onGuestRemove: (roomUid: string) => void
       onGuestSelectIndex: (roomIndex: number) => void
-      onHostReplaceQueue: (queue: CanonicalTrackInput[], currentIndex: number) => void
+      onHostReplaceQueue: (queue: CanonicalTrackInput[], currentIndex: number) => boolean
       onHostQueueReconciled?: (currentIndex: number) => void
       onEnrichTrack: (patch: TrackEnrichPatch) => void
       onUnresolvableTrack?: (track: CanonicalTrack) => void
@@ -195,11 +197,12 @@ export class TidalQueueSync {
         const nativeEl = typeof p?.fromIndex === 'number' ? PlayState.playQueue.elements[p.fromIndex] : undefined
         const roomUid = nativeEl ? this.roomUidByNativeUid.get(nativeEl.uid) : undefined
         const room = this.hooks.getRoom()
-        if (roomUid && room && typeof p?.toIndex === 'number') {
+        if (roomUid && room && typeof p?.fromIndex === 'number' && typeof p?.toIndex === 'number') {
           const fromRoomIdx = room.queue.findIndex((t) => t.uid === roomUid)
           const targetNativeEl = PlayState.playQueue.elements[p.toIndex]
           const targetUid = targetNativeEl ? this.roomUidByNativeUid.get(targetNativeEl.uid) : undefined
-          const toRoomIdx = targetUid ? room.queue.findIndex((t) => t.uid === targetUid) : room.queue.length - 1
+          let toRoomIdx = targetUid ? room.queue.findIndex((t) => t.uid === targetUid) : room.queue.length - 1
+          if (p.toIndex > p.fromIndex && targetUid) toRoomIdx -= 1
           if (fromRoomIdx >= 0 && toRoomIdx >= 0) {
             this.hooks.onGuestMove(fromRoomIdx, toRoomIdx)
           }
@@ -377,10 +380,12 @@ export class TidalQueueSync {
     )
 
     const pq = PlayState.playQueue
-    const sameTrackSet =
+    const sameTracks =
       pq.elements.length === playable.length &&
-      pq.elements.every((el: redux.PlayQueueElement, i: number) => String(el.mediaItemId) === playable[i]?.tidalId) &&
-      (playable.length === 0 || pq.currentIndex === targetPlayableIdx)
+      pq.elements.every((el: redux.PlayQueueElement, i: number) => String(el.mediaItemId) === playable[i]?.tidalId)
+    const sameTrackSet =
+      sameTracks &&
+      (this.hooks.getRole() === 'guest' || playable.length === 0 || pq.currentIndex === targetPlayableIdx)
 
     if (sameTrackSet) {
       this.lastObservedElements = pq.elements
@@ -390,7 +395,8 @@ export class TidalQueueSync {
     }
 
     if (this.hooks.getRole() === 'host') {
-      this.applyHostDeltas(room, playable)
+      this.applyHostDeltas(room, playable, this.ownReplaceEcho)
+      this.ownReplaceEcho = false
       this.rebuildNativeIndexMap(playable)
       return
     }
@@ -422,18 +428,6 @@ export class TidalQueueSync {
     return this.roomTrackByRoomUid.get(roomUid)
   }
 
-  roomUidAtNativeIndex(index: number): string | null {
-    const el = PlayState.playQueue.elements[index]
-    return el ? this.roomUidByNativeUid.get(el.uid) ?? null : null
-  }
-
-  nativeIndexForRoomUid(roomUid: string): number {
-    for (let i = 0; i < PlayState.playQueue.elements.length; i++) {
-      if (this.roomUidByNativeUid.get(PlayState.playQueue.elements[i]!.uid) === roomUid) return i
-    }
-    return -1
-  }
-
   clearMappings(): void {
     this.roomUidByNativeUid.clear()
     this.nativeUidByRoomUid.clear()
@@ -444,6 +438,8 @@ export class TidalQueueSync {
     this.unresolvableAt.clear()
     this.hostRoomUids.clear()
     this.hostCurrentUid = null
+    this.lastReconcileSig = ''
+    this.ownReplaceEcho = false
   }
 
   private pumpUnresolved(): void {
@@ -468,6 +464,7 @@ export class TidalQueueSync {
 
   applyQueueOp(op: QueuePatchOp): void {
     if (this.hooks.getRole() !== 'host') return
+    this.ownReplaceEcho = op.kind === 'replace'
     const room = this.hooks.getRoom()
     const elements = PlayState.playQueue.elements
     if (op.kind === 'remove') {
@@ -484,12 +481,15 @@ export class TidalQueueSync {
         elements.every((el, i) => this.roomUidByNativeUid.get(el.uid) === room.queue[i]?.uid)
       if (!inSync) return
       this.ownOp(() => {
-        redux.actions['playQueue/MOVE_TRACK']?.({ fromIndex: op.fromIndex, toIndex: op.toIndex })
+        redux.actions['playQueue/MOVE_TRACK']?.({
+          fromIndex: op.fromIndex,
+          toIndex: op.toIndex > op.fromIndex ? op.toIndex + 1 : op.toIndex,
+        })
       })
     }
   }
 
-  private applyHostDeltas(room: RoomState, playable: PlayableEntry[]): void {
+  private applyHostDeltas(room: RoomState, playable: PlayableEntry[], ownEcho: boolean): void {
     const pq = PlayState.playQueue
     const nativeIds = new Set(pq.elements.map((el) => String(el.mediaItemId)))
     const added = playable.filter((p) => !this.hostRoomUids.has(p.track.uid) && !nativeIds.has(p.tidalId))
@@ -509,7 +509,7 @@ export class TidalQueueSync {
 
     const current = room.queue[room.currentIndex]
     const currentUid = current?.uid ?? null
-    if (current && currentUid !== this.hostCurrentUid) {
+    if (current && !ownEcho && currentUid !== this.hostCurrentUid) {
       const target = playable.find((p) => p.track.uid === currentUid)
       const idx = target
         ? PlayState.playQueue.elements.findIndex((el) => {
@@ -613,7 +613,13 @@ export class TidalQueueSync {
         }),
       )
 
-      this.hooks.onHostReplaceQueue(replacements, relIndex)
+      const sig = JSON.stringify([
+        relIndex,
+        replacements.map((t) => [t.uid, t.ids, t.title, t.artist, t.durationMs, t.isrc ?? '', t.album ?? '', t.coverUrl ?? '']),
+      ])
+      if (sig === this.lastReconcileSig) return
+
+      if (this.hooks.onHostReplaceQueue(replacements, relIndex)) this.lastReconcileSig = sig
       this.hooks.onHostQueueReconciled?.(relIndex)
     })
   }

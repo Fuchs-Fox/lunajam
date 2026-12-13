@@ -291,7 +291,7 @@ export class PopoverController {
     if (!target || !this.layer) return
     if (this.layer.contains(target)) return
     if (this.anchor && this.anchor.contains(target)) return
-    if ((target as Element).closest?.('.lj-ctx-layer')) return
+    if ((target as Element).closest?.('.lj-ctx-layer, .lj-modal-layer')) return
     this.close()
   }
 

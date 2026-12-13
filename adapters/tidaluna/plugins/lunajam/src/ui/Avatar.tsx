@@ -16,10 +16,10 @@ export function initialsFor(name: string): string {
   return clean ? clean.charAt(0).toUpperCase() : '?'
 }
 
-export function platformLabel(platform: ParticipantProfile['platform']): string {
+export function platformLabel(platform: ParticipantProfile['platform']): string | null {
   switch (platform) {
     case 'tidal':
-      return 'TIDAL'
+      return null
     case 'spotify':
       return 'Spotify'
     case 'youtube':

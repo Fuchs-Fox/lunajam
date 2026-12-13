@@ -1,5 +1,6 @@
 import QRCode from 'qrcode'
 import { Fragment, useEffect, useId, useRef, useState, useSyncExternalStore, type FC } from 'react'
+import { createPortal } from 'react-dom'
 import {
   copyText,
   formatCode,
@@ -10,12 +11,15 @@ import {
 } from '@everything-jam/protocol'
 import { normalizeServerUrl } from '../session/settings'
 import {
+  openTrackAlbum,
   openTrackArtist,
   subscribeTrackStore,
+  trackAlbumLink,
   trackArtistLinks,
   trackArtists,
 } from '../tidal/metadata'
 import { Avatar, AvatarStack, platformLabel } from './Avatar'
+import { hideTip, showTip } from './tooltip'
 import { useReflow } from './useReflow'
 import { IconBan, IconCheck, IconCopy, IconHeadphones, IconQr, IconSpeaker } from './icons'
 
@@ -33,23 +37,48 @@ const QueueRow: FC<{
   const artistId = useId()
   const stored = useSyncExternalStore(subscribeTrackStore, () => trackArtists(track.ids?.tidal))
   const artists = trackArtistLinks(track, stored)
+  const album = trackAlbumLink(track)
+  const platform = platformLabel(track.addedBy.platform)
+  const cover = track.coverUrl ? (
+    <img
+      src={track.coverUrl}
+      alt=""
+      width={36}
+      height={36}
+      referrerPolicy="no-referrer"
+      decoding="async"
+      loading="lazy"
+      onError={(ev) => {
+        ev.currentTarget.style.visibility = 'hidden'
+      }}
+    />
+  ) : null
 
   return (
     <div className={`lj-mini-row${isCurrent ? ' is-current' : ''}`}>
-      <span className="lj-mini-cover" aria-hidden="true">
-        {track.coverUrl ? (
-          <img
-            src={track.coverUrl}
-            alt=""
-            referrerPolicy="no-referrer"
-            decoding="async"
-            loading="lazy"
-            onError={(ev) => {
-              ev.currentTarget.style.visibility = 'hidden'
-            }}
-          />
-        ) : null}
-      </span>
+      {album ? (
+        <button
+          type="button"
+          className="lj-mini-cover"
+          aria-label={`Album ${album.title}`}
+          onMouseEnter={(ev) => showTip(ev.currentTarget, album.title)}
+          onMouseLeave={hideTip}
+          onFocus={(ev) => showTip(ev.currentTarget, album.title, 0)}
+          onBlur={hideTip}
+          onClick={() => {
+            hideTip()
+            void openTrackAlbum(track).then((opened) => {
+              if (opened) onClose?.()
+            })
+          }}
+        >
+          {cover}
+        </button>
+      ) : (
+        <span className="lj-mini-cover" aria-hidden="true">
+          {cover}
+        </span>
+      )}
       <div className="lj-mini-title" id={titleId}>
         {track.title || 'Track'}
       </div>
@@ -71,8 +100,8 @@ const QueueRow: FC<{
                 </button>
               </Fragment>
             ))
-          : track.artist || 'TIDAL'}{' '}
-        · {platformLabel(track.addedBy.platform)}
+          : track.artist || 'TIDAL'}
+        {platform ? ` · ${platform}` : ''}
       </div>
       <button
         type="button"
@@ -132,12 +161,16 @@ export const JamBody: FC<JamBodyProps> = ({
   const [rosterOpen, setRosterOpen] = useState(false)
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'manual'>('idle')
   const [qrSvg, setQrSvg] = useState('')
+  const [qrBig, setQrBig] = useState(false)
   const urlRef = useRef<HTMLParagraphElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
+  const qrBtnRef = useRef<HTMLButtonElement>(null)
+  const qrBigBtnRef = useRef<HTMLButtonElement>(null)
 
   const origin = normalizeServerUrl(serverUrl)
   const joinUrl = room ? `${origin}/join/${room.code}` : ''
   const count = room?.participants.length ?? 0
+  const qrSrc = qrSvg ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSvg)}` : ''
 
   useReflow(listRef, room?.currentIndex ?? -1, room?.queue)
 
@@ -166,6 +199,24 @@ export const JamBody: FC<JamBodyProps> = ({
     if (inviteOpen) return
     setCopyState('idle')
   }, [inviteOpen])
+
+  useEffect(() => {
+    if (!qrBig) return
+    qrBigBtnRef.current?.focus()
+    const onKey = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Tab') ev.preventDefault()
+      if (ev.key === 'Escape') {
+        ev.preventDefault()
+        ev.stopPropagation()
+        setQrBig(false)
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      window.removeEventListener('keydown', onKey, true)
+      qrBtnRef.current?.focus()
+    }
+  }, [qrBig])
 
   if (!room) {
     return (
@@ -245,16 +296,16 @@ export const JamBody: FC<JamBodyProps> = ({
       <div className={`lj-fold${inviteOpen ? ' is-open' : ''}`}>
         <div className="lj-fold-clip" inert={!inviteOpen}>
           <div className="lj-invite-panel">
-            <div className="lj-qr-frame">
-              {qrSvg ? (
-                <img
-                  src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSvg)}`}
-                  width={120}
-                  height={120}
-                  alt="Invite QR code"
-                />
-              ) : null}
-            </div>
+            <button
+              type="button"
+              className="lj-qr-frame"
+              aria-label="Enlarge QR code"
+              aria-expanded={qrBig}
+              ref={qrBtnRef}
+              onClick={() => setQrBig(true)}
+            >
+              {qrSrc ? <img src={qrSrc} width={120} height={120} alt="" /> : null}
+            </button>
             <div className="lj-invite-meta">
               <p className="lj-room-code">{formatCode(room.code)}</p>
               <p className="lj-room-url" title={joinUrl} ref={urlRef}>
@@ -298,7 +349,9 @@ export const JamBody: FC<JamBodyProps> = ({
                   <div className="lj-roster-name">
                     {p.name}
                     {p.cid === cid ? ' (you)' : ''}
-                    <span className="lj-platform-meta">· {platformLabel(p.platform)}</span>
+                    {platformLabel(p.platform) ? (
+                      <span className="lj-platform-meta">· {platformLabel(p.platform)}</span>
+                    ) : null}
                   </div>
                   <div className={`lj-roster-role${p.role === 'host' ? ' is-host' : ''}`}>
                     {p.role === 'host'
@@ -434,6 +487,31 @@ export const JamBody: FC<JamBodyProps> = ({
           <p className="lj-error">{error}</p>
         </div>
       )}
+
+      {qrBig
+        ? createPortal(
+            <div className="lj-root lj-modal-layer">
+              <div className="lj-modal-backdrop" onClick={() => setQrBig(false)}>
+                <div className="lj-qr-big" role="dialog" aria-modal="true" aria-label="Invite QR code">
+                  <button
+                    type="button"
+                    className="lj-qr-big-frame"
+                    aria-label="Close QR code"
+                    ref={qrBigBtnRef}
+                    onClick={() => setQrBig(false)}
+                  >
+                    {qrSrc ? <img src={qrSrc} width={240} height={240} alt="" /> : null}
+                  </button>
+                  <p className="lj-room-code">{formatCode(room.code)}</p>
+                  <p className="lj-room-url" title={joinUrl}>
+                    {joinUrl}
+                  </p>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   )
 }

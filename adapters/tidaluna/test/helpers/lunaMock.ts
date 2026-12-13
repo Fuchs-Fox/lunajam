@@ -48,8 +48,12 @@ const storeState = {
 let mockPluginStorage: Record<string, unknown> = {}
 let isrcCatalog: Record<string, { id: string; title?: string; artist?: string; duration?: number }> = {}
 let unavailableIds = new Set<string>()
+let videoOnlyIds = new Set<string>()
 let searchResults: Array<{ id: string | number; duration?: number; isrc?: string | null }> = []
-let remoteTracks: Record<string, { artists?: Array<{ id?: string | number; name: string }> }> = {}
+
+type FakeArtist = { id?: string | number; name: string }
+type FakeAlbum = { id?: string | number; title: string }
+let remoteTracks: Record<string, { artists?: FakeArtist[]; album?: FakeAlbum }> = {}
 
 const interceptMap = new Map<string, Set<InterceptFn>>()
 const dispatched: Array<{ type: string; payload: unknown }> = []
@@ -73,6 +77,7 @@ export function resetLunaMock(): void {
   mockPluginStorage = {}
   isrcCatalog = {}
   unavailableIds = new Set()
+  videoOnlyIds = new Set()
   searchResults = []
   remoteTracks = {}
   interceptMap.clear()
@@ -113,18 +118,22 @@ export function setFakeSearchResults(
 }
 
 export function setFakeMediaItems(
-  items: Record<string, { title: string; version?: string | null; duration?: number; isrc?: string | null; artists?: Array<{ id?: string | number; name: string }>; album?: { title: string; cover: string } }>,
+  items: Record<string, { title: string; version?: string | null; duration?: number; isrc?: string | null; artists?: FakeArtist[]; album?: FakeAlbum & { cover: string } }>,
 ): void {
   const wrapped = Object.fromEntries(Object.entries(items).map(([id, item]) => [id, { type: 'track', item }]))
   storeState.content.mediaItems = { ...storeState.content.mediaItems, ...wrapped }
 }
 
-export function setFakeRemoteTracks(tracks: Record<string, { artists: Array<{ id: string | number; name: string }> }>): void {
+export function setFakeRemoteTracks(tracks: Record<string, { artists: FakeArtist[]; album?: FakeAlbum }>): void {
   remoteTracks = { ...tracks }
 }
 
 export function setFakeUnavailableTracks(ids: string[]): void {
   unavailableIds = new Set(ids)
+}
+
+export function setFakeVideoOnlyTracks(ids: string[]): void {
+  videoOnlyIds = new Set(ids)
 }
 
 export function setFakeCurrentTime(currentTimeSec: number, playTimeSec = currentTimeSec): void {
@@ -252,6 +261,7 @@ export const redux = {
           } else if (prop === 'playbackControls/SEEK' && typeof payload === 'number') {
             storeState.playbackControls.latestCurrentTime = payload
           }
+          storeState.playQueue = { ...storeState.playQueue, elements: [...storeState.playQueue.elements] }
           for (const cb of storeSubscribers) cb()
         }
       },
@@ -322,18 +332,19 @@ export const PlayState = {
 }
 
 export const MediaItem = {
-  async fromId(id: string | number) {
+  async fromId(id: string | number, contentType?: 'track' | 'video') {
     const key = String(id)
     if (unavailableIds.has(key)) return undefined
+    if (videoOnlyIds.has(key) && contentType !== 'video') return undefined
     const track = {
       id: key,
       title: `Song ${key}`,
       artists: remoteTracks[key]?.artists ?? [{ name: 'Artist' }],
-      album: { title: 'Album' },
+      album: remoteTracks[key]?.album ?? { title: 'Album' },
       duration: 210,
       isrc: `USRC${key.slice(0, 8).padEnd(8, '0')}`,
     }
-    storeState.content.mediaItems[key] = { type: 'track', item: track }
+    storeState.content.mediaItems[key] = { type: contentType ?? 'track', item: track }
     return {
       id: key,
       duration: 210,

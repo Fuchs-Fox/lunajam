@@ -112,8 +112,9 @@ export function parseResolveQuery(rawInput: string): ParsedQuery | null {
     }
   }
 
-  const isrcCandidate = normalizeIsrc(trimmed.replace(/^isrc:/i, ''))
-  if (isrcCandidate && (/^isrc:/i.test(trimmed) || /^[A-Z]{2}[A-Z0-9]{3}\d{7}$/i.test(trimmed))) {
+  const bare = trimmed.replace(/^isrc:/i, '')
+  const isrcCandidate = normalizeIsrc(bare)
+  if (isrcCandidate && (/^isrc:/i.test(trimmed) || /^[A-Z0-9-]+$/i.test(bare))) {
     return { kind: 'isrc', isrc: isrcCandidate }
   }
 
@@ -241,9 +242,13 @@ export class TrackResolver {
         },
         signal: AbortSignal.timeout(4500),
       })
-      if (!res.ok) return null
+      if (!res.ok) {
+        console.warn(`Resolver upstream ${url.split('?')[0]} answered ${res.status}`)
+        return null
+      }
       return (await res.json()) as T
-    } catch {
+    } catch (err) {
+      console.warn(`Resolver upstream ${url.split('?')[0]} failed`, err)
       return null
     }
   }

@@ -16,7 +16,6 @@ await esbuild.build({
   external: ['node:*'],
   alias: {
     '@everything-jam/protocol': path.join(root, 'packages/protocol/src/index.ts'),
-    '@everything-jam/sync-engine': path.join(root, 'packages/sync-engine/src/index.ts'),
   },
   banner: {
     js: "import { createRequire as __ejCreateRequire } from 'node:module'; const require = __ejCreateRequire(import.meta.url);",

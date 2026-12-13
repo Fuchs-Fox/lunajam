@@ -35,12 +35,7 @@ export class SeekTracker {
     this.ewmaMs = clamp(initialLatencyMs, 0, 600)
   }
 
-  latencyMs(): number {
-    return this.ewmaMs
-  }
-
-  isBusy(nowMs: number, forceEpochBump: boolean): boolean {
-    if (forceEpochBump) return false
+  isBusy(nowMs: number): boolean {
     if (this.inFlight && nowMs - this.issuedAtMs < SEEK_IN_FLIGHT_TIMEOUT_MS) {
       return true
     }
@@ -51,7 +46,7 @@ export class SeekTracker {
   }
 
   canDriftSeek(nowMs: number): boolean {
-    if (this.isBusy(nowMs, false)) return false
+    if (this.isBusy(nowMs)) return false
     if (this.lastCompletedAtMs > 0 && nowMs - this.lastCompletedAtMs < SEEK_ONLY_MIN_INTERVAL_MS) {
       return false
     }
@@ -157,10 +152,6 @@ export class DriftController {
     this.seekTracker = new SeekTracker(initialSeekLatencyMs ?? fallbackLatency)
   }
 
-  getProfile(): SyncProfile {
-    return this.profile
-  }
-
   setProfile(profile: SyncProfile): void {
     if (this.profile === profile) return
     this.profile = profile
@@ -184,10 +175,6 @@ export class DriftController {
     this.errorHistory = []
     this.sustainedDriftTicks = 0
     this.lastCmdRate = 1.0
-  }
-
-  seekLatencyMs(): number {
-    return this.seekTracker.latencyMs()
   }
 
   step(input: ControllerStepInput): ControllerAction {
@@ -295,7 +282,7 @@ export class DriftController {
       }
     }
 
-    if (this.seekTracker.isBusy(input.nowMs, false)) {
+    if (this.seekTracker.isBusy(input.nowMs)) {
       return {
         kind: 'hold',
         filteredErrorMs: rawErrorMs,

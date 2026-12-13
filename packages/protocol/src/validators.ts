@@ -1,6 +1,7 @@
 import {
   COVER_DOMAINS,
   MAX_BATCH_ADD,
+  MAX_MESSAGE_CHARS,
   MAX_PARTICIPANTS,
   MAX_QUEUE_TRACKS,
   PREVIEW_AUDIO_DOMAINS,
@@ -36,10 +37,10 @@ function isDisallowedChar(code: number): boolean {
   return (
     code <= 0x1f ||
     (code >= 0x7f && code <= 0x9f) ||
-    code === 0x200e ||
-    code === 0x200f ||
+    (code >= 0x200b && code <= 0x200f) ||
     (code >= 0x202a && code <= 0x202e) ||
-    (code >= 0x2066 && code <= 0x2069)
+    (code >= 0x2066 && code <= 0x2069) ||
+    code === 0x061c
   )
 }
 
@@ -122,6 +123,18 @@ export function formatCode(raw: string): string {
 
 export function isStandbyToken(raw: string): boolean {
   return STANDBY_RE.test(raw.trim())
+}
+
+const PEER_ID_RE = /^[A-Za-z0-9_-]{8,64}$/
+const PEER_ID_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+
+export function generatePeerId(): string {
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(32))
+  return Array.from(bytes, (b) => PEER_ID_CHARS[b % 64]).join('')
+}
+
+export function cleanPeerId(raw: unknown): string | undefined {
+  return typeof raw === 'string' && PEER_ID_RE.test(raw) ? raw : undefined
 }
 
 export function normalizeIsrc(raw: unknown): string | undefined {
@@ -417,7 +430,7 @@ function parseQueuePatchOp(raw: unknown): QueuePatchOp | null {
 }
 
 function parseJsonObject(raw: string): Record<string, unknown> | null {
-  if (typeof raw !== 'string' || raw.length > 262_144) return null
+  if (typeof raw !== 'string' || raw.length > MAX_MESSAGE_CHARS) return null
   try {
     const parsed: unknown = JSON.parse(raw)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
@@ -516,6 +529,7 @@ export function decodeClientMsg(raw: string): ClientMsg | null {
       ) {
         return null
       }
+      const peerId = cleanPeerId(obj.peerId)
       return {
         v: 3,
         t: 'room.join',
@@ -523,6 +537,7 @@ export function decodeClientMsg(raw: string): ClientMsg | null {
         profile,
         syncProfile: obj.syncProfile as SyncProfile,
         audioMode: obj.audioMode as AudioMode,
+        ...(peerId ? { peerId } : {}),
       }
     }
     case 'room.leave':

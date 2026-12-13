@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CanonicalTrackInput } from '@everything-jam/protocol'
-import { TrackResolver, type ResolveResponse } from '../src/resolver.js'
+import { TrackResolver, parseResolveQuery, type ResolveResponse } from '../src/resolver.js'
 import { TrackStore } from '../src/store.js'
 
 function apiMock(responder: (url: string) => unknown): { fetchFn: typeof fetch; calls: string[] } {
@@ -33,9 +33,15 @@ const appleUrl = 'https://music.apple.com/us/song/weights/1440858897'
 
 describe('@everything-jam/relay track resolver', () => {
   const stores: TrackStore[] = []
+  let warn: ReturnType<typeof vi.spyOn>
+
+  beforeEach(() => {
+    warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
 
   afterEach(() => {
     for (const store of stores.splice(0)) store.close()
+    vi.restoreAllMocks()
   })
 
   const open = () => {
@@ -323,5 +329,52 @@ describe('@everything-jam/relay track resolver', () => {
     expect(keyedApi.calls[1]).toBe(
       'https://api.song.link/v1-alpha.1/links?url=https%3A%2F%2Ftidal.com%2Fbrowse%2Ftrack%2F88888888&key=test-key',
     )
+  })
+
+  it('treats a hyphenated ISRC as an ISRC and looks it up once', async () => {
+    expect(parseResolveQuery('GB-DUW-00-00059')).toEqual({ kind: 'isrc', isrc: 'GBDUW0000059' })
+    expect(parseResolveQuery('isrc:gb-duw-00-00059')).toEqual({ kind: 'isrc', isrc: 'GBDUW0000059' })
+    expect(parseResolveQuery('GBDUW0000059')).toEqual({ kind: 'isrc', isrc: 'GBDUW0000059' })
+    expect(parseResolveQuery('Daft Punk - Discovery')?.kind).not.toBe('isrc')
+
+    const api = apiMock((url) =>
+      url.startsWith('https://api.deezer.com/2.0/track/isrc:')
+        ? deezerHit(3135556, 'Harder, Better, Faster, Stronger', 'Daft Punk')
+        : undefined,
+    )
+
+    const result = await new TrackResolver(open(), api.fetchFn).resolve('GB-DUW-00-00059')
+
+    expect(trackOf(result)).toMatchObject({ title: 'Harder, Better, Faster, Stronger', isrc: 'GBDUW0000059' })
+    expect(result?.sources).toEqual(['deezer:isrc'])
+    expect(api.calls).toEqual(['https://api.deezer.com/2.0/track/isrc:GBDUW0000059'])
+  })
+
+  it('logs each upstream failure with its status and without the query string', async () => {
+    const offline = new TrackResolver(open(), apiMock(() => undefined).fetchFn)
+    expect(await offline.resolve(spotifyUrl)).toBeNull()
+    expect(warn).toHaveBeenCalledWith('Resolver upstream https://open.spotify.com/oembed answered 404')
+
+    warn.mockClear()
+    const keyed = new TrackResolver(
+      open(),
+      apiMock((url) => (url.startsWith('https://open.spotify.com/oembed') ? daftPunk : undefined)).fetchFn,
+      'sekrit-key',
+    )
+    expect(await keyed.resolve(spotifyUrl)).toMatchObject({ track: { title: 'Harder Better Faster Stronger' } })
+
+    const lines = warn.mock.calls.map((call) => call.join(' '))
+    expect(
+      lines.some((line) => line.startsWith('Resolver upstream https://api.song.link/v1-alpha.1/links answered 404')),
+    ).toBe(true)
+    expect(lines.some((line) => line.startsWith('Resolver upstream https://api.deezer.com/search answered 404'))).toBe(true)
+    expect(lines.join('\n')).not.toContain('sekrit-key')
+
+    warn.mockClear()
+    const down = new TrackResolver(open(), async () => {
+      throw new Error('socket hang up')
+    })
+    expect(await down.resolve(spotifyUrl)).toBeNull()
+    expect(warn).toHaveBeenCalledWith('Resolver upstream https://open.spotify.com/oembed failed', expect.any(Error))
   })
 })

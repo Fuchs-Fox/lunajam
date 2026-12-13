@@ -10,6 +10,7 @@ import {
   setFakeDeviceMode,
   setFakeIsrcCatalog,
   setFakeSearchResults,
+  TidalApi,
 } from './helpers/lunaMock'
 
 async function waitFor(pred: () => boolean, timeoutMs = 4000): Promise<void> {
@@ -65,6 +66,24 @@ describe('adapters/tidaluna DOM, settings & metadata unit checks', () => {
     expect(storage.getDeviceTrimMs('headphones')).toBe(-35)
   })
 
+  it('gives the plugin one device id and replaces one that is not valid', async () => {
+    vi.resetModules()
+    const first = await import('./helpers/lunaMock')
+    first.setMockPluginStorage({ peerId: 'not a valid id!' })
+    const loaded = await import('../plugins/lunajam/src/tidal/storage')
+    await waitFor(() => /^[A-Za-z0-9_-]{8,64}$/.test(String(first.getMockPluginStorage().peerId)))
+    const kept = loaded.storage.get().peerId
+    expect(kept).toMatch(/^[A-Za-z0-9_-]{32}$/)
+    expect(first.getMockPluginStorage().peerId).toBe(kept)
+
+    vi.resetModules()
+    const second = await import('./helpers/lunaMock')
+    second.setMockPluginStorage({ peerId: kept })
+    const reloaded = await import('../plugins/lunajam/src/tidal/storage')
+    await waitFor(() => second.getMockPluginStorage().peerId === kept)
+    expect(reloaded.storage.get().peerId).toBe(kept)
+  })
+
   it('resolves foreign Spotify tracks via native ISRC first and TidalApi search within 2500ms duration window', async () => {
     setFakeIsrcCatalog({
       USRC12345678: { id: '777001' },
@@ -91,6 +110,25 @@ describe('adapters/tidaluna DOM, settings & metadata unit checks', () => {
       ids: { soundcloud: '998877' },
     })
     expect(bySearch).toEqual({ tidalId: '2002', isrc: 'GBAA00000002' })
+  })
+
+  it('forgets a foreign track whose search never answered, but remembers one that is really missing', async () => {
+    const unreachable = { uid: 'sp-9', title: 'Lost Signal', artist: 'Nora', durationMs: 150000, ids: { spotify: 'x9' } }
+    const offline = vi.spyOn(TidalApi, 'fetch').mockResolvedValue(undefined)
+    expect(await resolveCanonicalToTidalId(unreachable)).toBeNull()
+    expect(await resolveCanonicalToTidalId(unreachable)).toBeNull()
+    expect(offline).toHaveBeenCalledTimes(2)
+
+    offline.mockRestore()
+    setFakeSearchResults([{ id: 3003, duration: 150, isrc: 'GBAA00000003' }])
+    expect(await resolveCanonicalToTidalId(unreachable)).toEqual({ tidalId: '3003', isrc: 'GBAA00000003' })
+
+    setFakeSearchResults([])
+    const counted = vi.spyOn(TidalApi, 'fetch')
+    const missing = { ...unreachable, uid: 'sp-10', title: 'Never Was' }
+    expect(await resolveCanonicalToTidalId(missing)).toBeNull()
+    expect(await resolveCanonicalToTidalId(missing)).toBeNull()
+    expect(counted).toHaveBeenCalledTimes(1)
   })
 
   it('detects pi-rate audio element while ignoring muted looping canvas video, and switches to seek-only in exclusive mode', () => {

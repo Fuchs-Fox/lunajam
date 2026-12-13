@@ -117,6 +117,15 @@ export class TrackStore {
         canonical_key TEXT NOT NULL,
         PRIMARY KEY (platform, platform_id)
       );
+      CREATE TABLE IF NOT EXISTS rooms (
+        code TEXT PRIMARY KEY,
+        data TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
     `)
   }
 
@@ -261,6 +270,37 @@ export class TrackStore {
     this
       .stmt('DELETE FROM platform_links WHERE canonical_key NOT IN (SELECT canonical_key FROM track_mappings)')
       .run()
+  }
+
+  saveRoom(code: string, data: string, now = Date.now()): void {
+    this
+      .stmt(
+        'INSERT INTO rooms (code, data, updated_at) VALUES (?, ?, ?) ON CONFLICT(code) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at',
+      )
+      .run(code, data, now)
+  }
+
+  deleteRoom(code: string): void {
+    this.stmt('DELETE FROM rooms WHERE code = ?').run(code)
+  }
+
+  loadRooms(): Array<{ code: string; data: string }> {
+    return this.stmt('SELECT code, data FROM rooms').all().map((row) => {
+      const { code, data } = row as { code: string; data: string }
+      return { code, data }
+    })
+  }
+
+  getMeta(key: string): string | null {
+    const row = this.stmt('SELECT value FROM meta WHERE key = ?').get(key) as { value: string } | undefined
+    return row ? row.value : null
+  }
+
+  setMeta(key: string, value: string): void {
+    this.stmt('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(
+      key,
+      value,
+    )
   }
 
   close(): void {

@@ -8,8 +8,5 @@
     "types": ["node"]
   },
   "include": ["src/**/*.ts"],
-  "references": [
-    { "path": "../../packages/protocol" },
-    { "path": "../../packages/sync-engine" }
-  ]
+  "references": [{ "path": "../../packages/protocol" }]
 }
